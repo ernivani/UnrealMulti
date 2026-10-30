@@ -1,0 +1,10 @@
+[
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Source/Tools/Tools.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Default/Tools.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2/Engine/Source"
+	}
+]

@@ -1,0 +1,879 @@
+{
+	"folders": [
+		{
+			"name": "Tools",
+			"path": "."
+		},
+		{
+			"name": "UE5",
+			"path": "/home/ernicani/UnrealEngine-5.8.2"
+		}
+	],
+	"settings": {
+		"js/ts.tsc.autoDetect": "off",
+		"npm.autoDetect": "off",
+		"terminal.integrated.env.linux": {
+			"PATH": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64:${env:PATH}",
+			"DOTNET_ROOT": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64",
+			"DOTNET_HOST_PATH": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64/dotnet",
+			"DOTNET_MULTILEVEL_LOOKUP": "0",
+			"DOTNET_ROLL_FORWARD": "LatestMajor"
+		}
+	},
+	"extensions": {
+		"recommendations": [
+			"ms-vscode.cpptools",
+			"ms-dotnettools.csharp"
+		]
+	},
+	"tasks": {
+		"version": "2.0.0",
+		"tasks": [
+			{
+				"label": "Tools Linux Debug Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Debug Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools Linux Debug Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Debug Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux DebugGame Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux DebugGame Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools Linux DebugGame Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux DebugGame Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Development Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Development Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools Linux Development Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Development Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Test Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Test Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools Linux Test Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Test Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Shipping Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Shipping Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools Linux Shipping Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools Linux Shipping Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"Linux",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Debug Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Debug Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools LinuxArm64 Debug Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Debug Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 DebugGame Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 DebugGame Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools LinuxArm64 DebugGame Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 DebugGame Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Development Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Development Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools LinuxArm64 Development Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Development Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Test Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Test Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools LinuxArm64 Test Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Test Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Test",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Shipping Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Shipping Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"Tools LinuxArm64 Shipping Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "Tools LinuxArm64 Shipping Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"Tools",
+					"LinuxArm64",
+					"Shipping",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Debug Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Debug Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"ToolsEditor Linux Debug Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Debug Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Debug",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux DebugGame Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux DebugGame Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"ToolsEditor Linux DebugGame Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux DebugGame Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"DebugGame",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Development Build",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Development Rebuild",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex"
+				],
+				"problemMatcher": "$msCompile",
+				"dependsOn": [
+					"ToolsEditor Linux Development Clean"
+				],
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			},
+			{
+				"label": "ToolsEditor Linux Development Clean",
+				"group": "build",
+				"command": "Engine/Build/BatchFiles/Linux/Build.sh",
+				"args": [
+					"ToolsEditor",
+					"Linux",
+					"Development",
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-waitmutex",
+					"-clean"
+				],
+				"problemMatcher": "$msCompile",
+				"type": "shell",
+				"options": {
+					"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+				}
+			}
+		]
+	},
+	"launch": {
+		"version": "0.2.0",
+		"configurations": [
+			{
+				"name": "Launch Tools (Debug)",
+				"request": "launch",
+				"program": "/home/ernicani/Documents/code/test/Tools/Binaries/Linux/UnrealGame-Linux-Debug",
+				"preLaunchTask": "Tools Linux Debug Build",
+				"args": [
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch Tools (DebugGame)",
+				"request": "launch",
+				"program": "/home/ernicani/Documents/code/test/Tools/Binaries/Linux/UnrealGame-Linux-DebugGame",
+				"preLaunchTask": "Tools Linux DebugGame Build",
+				"args": [
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch Tools (Development)",
+				"request": "launch",
+				"program": "/home/ernicani/Documents/code/test/Tools/Binaries/Linux/UnrealGame",
+				"preLaunchTask": "Tools Linux Development Build",
+				"args": [
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch Tools (Test)",
+				"request": "launch",
+				"program": "/home/ernicani/Documents/code/test/Tools/Binaries/Linux/UnrealGame-Linux-Test",
+				"preLaunchTask": "Tools Linux Test Build",
+				"args": [
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch Tools (Shipping)",
+				"request": "launch",
+				"program": "/home/ernicani/Documents/code/test/Tools/Binaries/Linux/UnrealGame-Linux-Shipping",
+				"preLaunchTask": "Tools Linux Shipping Build",
+				"args": [
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch ToolsEditor (Debug)",
+				"request": "launch",
+				"program": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/Linux/UnrealEditor-Linux-Debug",
+				"preLaunchTask": "ToolsEditor Linux Debug Build",
+				"args": [
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject"
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch ToolsEditor (DebugGame)",
+				"request": "launch",
+				"program": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/Linux/UnrealEditor-Linux-DebugGame",
+				"preLaunchTask": "ToolsEditor Linux DebugGame Build",
+				"args": [
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject"
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Launch ToolsEditor (Development)",
+				"request": "launch",
+				"program": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/Linux/UnrealEditor",
+				"preLaunchTask": "ToolsEditor Linux Development Build",
+				"args": [
+					"/home/ernicani/Documents/code/test/Tools/Tools.uproject"
+				],
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2",
+				"type": "cppdbg",
+				"visualizerFile": "/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/VisualStudioDebugging/Unreal.natvis",
+				"showDisplayString": true
+			},
+			{
+				"name": "Generate Project Files",
+				"type": "coreclr",
+				"request": "launch",
+				"preLaunchTask": "UnrealBuildTool Linux Development Build",
+				"program": "/home/ernicani/UnrealEngine-5.8.2/Engine/Build/BatchFiles/RunUBT.sh",
+				"args": [
+					"-projectfiles",
+					"-vscode",
+					"-project=/home/ernicani/Documents/code/test/Tools/Tools.uproject",
+					"-game",
+					"-engine",
+					"-dotnet"
+				],
+				"env": {
+					"PATH": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64:${env:PATH}",
+					"DOTNET_ROOT": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64",
+					"DOTNET_HOST_PATH": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64/dotnet",
+					"DOTNET_MULTILEVEL_LOOKUP": "0",
+					"DOTNET_ROLL_FORWARD": "LatestMajor"
+				},
+				"console": "internalConsole",
+				"internalConsoleOptions": "openOnSessionStart",
+				"stopAtEntry": false,
+				"cwd": "/home/ernicani/UnrealEngine-5.8.2"
+			}
+		]
+	}
+}
