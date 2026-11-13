@@ -3,51 +3,52 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "IMessageContext.h"
+#include "CollabLevelSync.h"
 #include "TickableEditorObject.h"
 #include "UObject/StrongObjectPtr.h"
 
 class AActor;
 class ACameraActor;
-class APlayerController;
-class UCanvas;
+class FCollabBusHub;
+class FCollabConnection;
+class FCollabTcpListener;
 class FJsonObject;
 class FJsonValue;
 class FLevelEditorViewportClient;
-class FMessageEndpoint;
-struct FCollabBusMessage;
-class FSocket;
 class UMaterialInstanceDynamic;
 class UPrimitiveComponent;
-class UStaticMeshComponent;
+class UTextRenderComponent;
 class UWorld;
 
+/** What the panel shows about one other participant. */
+struct FCollabParticipantInfo
+{
+	int32 Id = 0;
+	FString Name;
+	FLinearColor Color = FLinearColor::White;
+	int32 SelectionCount = 0;
+	int32 UnresolvedCount = 0;
+	bool bIsHost = false;
+	bool bFollowsMe = false;
+	bool bOnOtherLevel = false;
+	bool bDiverged = false;
+	bool bHasCamera = false;
+};
+
 /**
- * One-to-one editor presence session.
- * Two transports carry the same JSON messages:
- *   - TCP: direct socket, link udcollab://ip:port/CODE
- *   - Message Bus: Unreal's UdpMessaging, editors find each other on the LAN, link udcollab://bus/CODE
- * Each side shares its viewport camera and actor selection; nothing in the level is modified.
- *
- * Wire format: [uint32 little-endian length][UTF-8 JSON], messages:
- *   hello   (guest -> host) { type, code, name, level }
- *   welcome (host -> guest) { type, name, level }
- *   reject  (host -> guest) { type, reason }
- *   bye     (both)          { type }
- *   state   (both, ~10 Hz)  { type, cam: { loc, rot, fov }, sel: [actor paths], moves?: [{ path, loc, rot, scale }] }
- *
- * Moves: each side sends the new transform of its selected actors when they change, the other side applies it.
+ * A collaboration session between up to 8 editors: one host, guests connected to it.
+ * The host relays every guest's presence (camera, selection) and level edits to the other guests.
+ * Transport is TCP or Unreal's Message Bus (see FCollabConnection), the level work is FCollabLevelSync.
  */
 class FCollabSession : public FTickableEditorObject
 {
 public:
-	enum class EState : uint8
+	enum class EPhase : uint8
 	{
 		Idle,
-		Hosting,		// listening, no guest yet
-		Connecting,		// guest: TCP connect in progress
-		Handshaking,	// socket open, waiting for hello/welcome
-		Connected
+		Hosting,	// session open, 0..7 guests
+		Joining,	// guest: connecting / waiting for welcome
+		Joined		// guest: in the session
 	};
 
 	enum class EStatusKind : uint8 { Info, Ok, Warning, Error };
@@ -55,43 +56,41 @@ public:
 	FCollabSession();
 	virtual ~FCollabSession() override;
 
-	/** Starts hosting, over TCP on Port or over the Message Bus (bUseMessageBus). On failure, the status explains why. */
-	bool Host(int32 Port);
-
-	/** Parses an invite link and starts connecting; the link tells which transport to use. On failure, the status explains why. */
+	/** Opens a session with the user's settings (port, transport, edit sync). On failure the status says why. */
+	bool Host();
+	/** Joins from an invite link; the link tells the transport. On failure the status says why. */
 	bool Join(const FString& InviteLink);
+	/** Leaves (or closes, for the host) the session and tells the others. */
+	void Leave(const FText& Reason = FText::GetEmpty(), EStatusKind ReasonKind = EStatusKind::Info);
 
-	/** Closes every socket and goes back to Idle. Reason, if any, becomes the status message. */
-	void Disconnect(const FText& Reason = FText::GetEmpty(), EStatusKind ReasonKind = EStatusKind::Info);
-
-	/** Moves the local viewport to where the peer is looking. */
-	void GoToPeerCamera() const;
-
-	/** While following, our viewport rides along with the peer's view. Selecting the peer's camera only shows Unreal's preview inset. */
-	bool IsFollowingPeer() const;
-	void SetFollowPeer(bool bFollow);
-	bool IsPeerFollowingMe() const { return bPeerIsFollowingMe; }
-
-	EState GetState() const { return State; }
+	EPhase GetPhase() const { return Phase; }
+	bool IsIdle() const { return Phase == EPhase::Idle; }
+	bool IsInSession() const { return Phase == EPhase::Hosting || Phase == EPhase::Joined; }
 	FText GetStatusText() const { return StatusText; }
 	EStatusKind GetStatusKind() const { return StatusKind; }
 	FString GetInviteLink() const;
-	const FString& GetPeerName() const { return PeerName; }
-	int32 GetPeerSelectionCount() const { return PeerSelectedActors.Num(); }
-	int32 GetPeerUnresolvedCount() const { return PeerUnresolvedCount; }
-	bool HasLevelMismatch() const { return bLevelMismatch; }
-	const FString& GetPeerLevel() const { return PeerLevel; }
+	bool IsUsingMessageBus() const { return bMessageBus; }
 
-	/** Name shown to the peer. */
-	FString LocalName;
+	TArray<FCollabParticipantInfo> GetParticipants() const;
+	/** Changes whenever someone joins or leaves, so the panel knows when to rebuild its list. */
+	uint32 GetRosterVersion() const { return RosterVersion; }
 
-	/** Host over Unreal's Message Bus instead of a TCP port. Guests follow whatever the link says. */
-	bool bUseMessageBus = false;
+	bool IsSyncingEdits() const { return IsInSession() && bSyncEdits; }
+	bool IsSavingLocked() const { return LevelSync.IsSavingLocked(); }
+	/** Guest: our level no longer matches the host's. */
+	bool IsLevelDiverged() const { return bDiverged; }
+	bool CanResync() const { return Phase == EPhase::Joined && bSyncEdits && !bResyncPending; }
+	bool IsResyncPending() const { return bResyncPending; }
+	void RequestResync();
+	/** Last edit that couldn't be synchronized, if any. */
+	FText GetEditWarning() const { return EditWarning; }
 
-	bool IsUsingMessageBus() const { return bBusSession; }
+	void Follow(int32 ParticipantId);
+	void StopFollowing();
+	int32 GetFollowedId() const { return FollowedId; }
+	void GoTo(int32 ParticipantId) const;
 
-	/** Color of the peer's camera and selection, taken from the editor theme. */
-	static FLinearColor GetPeerColor();
+	static FLinearColor GetParticipantColor(int32 ParticipantId);
 
 	// FTickableEditorObject
 	virtual void Tick(float DeltaTime) override;
@@ -99,99 +98,149 @@ public:
 	virtual TStatId GetStatId() const override;
 
 private:
+	struct FParticipant
+	{
+		int32 Id = 0;
+		FString Name;
+		FString Level;
+		double LastHeard = 0.0;
+
+		bool bHasCamera = false;
+		FVector CamLocation = FVector::ZeroVector;
+		FRotator CamRotation = FRotator::ZeroRotator;
+		float Fov = 90.f;
+		int32 FollowingId = INDEX_NONE;
+		bool bDiverged = false;
+
+		TArray<FString> SelectionPaths;
+		TArray<TWeakObjectPtr<AActor>> SelectedActors;
+		int32 Unresolved = 0;
+
+		// Viewport visuals: transient, never saved
+		TWeakObjectPtr<ACameraActor> Camera;
+		TWeakObjectPtr<UTextRenderComponent> Label;
+		bool bCameraSpawned = false;	// spawned by us: if it's gone, the user deleted it
+		TStrongObjectPtr<UMaterialInstanceDynamic> Material;
+	};
+
+	/** Host side: one connected (or connecting) guest. */
+	struct FGuestLink
+	{
+		TUniquePtr<FCollabConnection> Connection;
+		int32 Id = INDEX_NONE;	// assigned once its hello is accepted
+		double OpenedAt = 0.0;
+		double LastHeard = 0.0;
+	};
+
 	void SetStatus(const FText& Text, EStatusKind Kind);
+	void EnterIdle();
 
-	void AcceptPendingConnection(double Now);
-	void UpdateConnecting(double Now);
-	void HandlePeerLost(const FText& Reason);
+	// Transport
+	void TickHost(double Now);
+	void TickJoining(double Now);
+	void TickJoined(double Now);
+	void SendToHost(const TSharedRef<FJsonObject>& Message);
+	void SendToGuests(const TSharedRef<FJsonObject>& Message, int32 ExceptId = INDEX_NONE);
+	void SendToGuest(FGuestLink& Link, const TSharedRef<FJsonObject>& Message);
+	void SendOps(const TCHAR* Type, const TArray<TSharedPtr<FJsonValue>>& Ops, FGuestLink* OnlyTo);
+	void DropGuest(int32 LinkIndex, const FText& Reason);
+	/** Lets a connection deliver its last message before it goes away. */
+	void Retire(TUniquePtr<FCollabConnection> Connection);
+	void PumpRetired(double Now);
 
-	bool TickTcp(double Now);
-	bool TickBus(double Now);
-	bool OpenBusEndpoint();
-	void HandleBusMessage(const FCollabBusMessage& Message, const TSharedRef<IMessageContext, ESPMode::ThreadSafe>& Context);
+	// Host message handling
+	void HandleGuestMessage(int32 LinkIndex, const FString& Json);
+	void AcceptGuest(FGuestLink& Link, const FJsonObject& Hello);
+	void RejectGuest(FGuestLink& Link, const TCHAR* Kind, const FString& Reason);
+	TSharedRef<FJsonObject> MakeRoster() const;
 
-	/** Sends a JSON message to the peer over the active transport. */
-	void SendJson(const TSharedRef<FJsonObject>& Message);
-	void QueueMessage(const TSharedRef<FJsonObject>& Message);
-	bool FlushOutgoing();
-	bool ReceiveIncoming();
-	void HandleMessage(const FString& Json);
-	void DispatchMessage(const FString& Type, const FJsonObject& Message);
-	void HandleHello(const FJsonObject& Message);
-	void HandleWelcome(const FJsonObject& Message);
-	void HandleState(const FJsonObject& Message);
-	void ApplyRemoteMoves(const TArray<TSharedPtr<FJsonValue>>& Moves);
+	// Guest message handling
+	void HandleHostMessage(const FString& Json);
+	void ApplyRoster(const FJsonObject& Message);
 
-	void SendHello();
-	void SendWelcome();
-	void SendState();
-	void EnterConnected(const FString& InPeerName, const FString& InPeerLevel);
+	// Shared
+	void ApplyState(FParticipant& Participant, const FJsonObject& Message);
+	void ApplyEdit(const FJsonObject& Message, int32 AuthorId);
+	TSharedRef<FJsonObject> MakeFullState(const FParticipant& Participant) const;
+	void SendLocalState(double Now);
+	void ResetLocalSendState();
+	void OnFingerprint(const FJsonObject& Message);
+	FParticipant& AddParticipant(int32 Id, const FString& Name, const FString& Level);
+	void RemoveParticipant(int32 Id);
 
-	void DrawPeer();
-	void ClearDrawing();
-	void UpdatePeerCameraActor(UWorld* World);
-	void DestroyPeerCameraActor();
-	bool IsPeerCameraDeleted() const { return bPeerCameraSpawned && !PeerCameraActor.IsValid(); }
-	void FollowPeer(float DeltaTime);
-	void DrawPeerLabel(UCanvas* Canvas, APlayerController* PlayerController);
-	void ApplySelectionHighlight();
-	void ClearSelectionHighlight();
+	// Visuals
+	void UpdateParticipantVisuals(FParticipant& Participant);
+	void DestroyParticipantVisuals(FParticipant& Participant);
+	void UpdateCameraActor(FParticipant& Participant, UWorld* World);
+	void RefreshHighlights();
+	void ClearHighlights();
+	void FollowTick(float DeltaTime);
+	/** Names face the local view and scale with distance so they stay readable. */
+	void UpdateLabels();
 	void OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);
-	void ResetPeer();
 
 	static UWorld* GetEditorWorld();
 	static FString GetLocalLevelName();
 	static FLevelEditorViewportClient* GetActiveViewportClient();
+	static FString GetLocalIp();
+	static FString SanitizeName(const FString& Name);
 
-	EState State = EState::Idle;
+	EPhase Phase = EPhase::Idle;
 	FText StatusText;
 	EStatusKind StatusKind = EStatusKind::Info;
 
-	// TCP transport
-	FSocket* ListenSocket = nullptr;	// host only
-	FSocket* Socket = nullptr;			// connection to the peer
-
-	// Message Bus transport
-	bool bBusSession = false;
-	TSharedPtr<FMessageEndpoint, ESPMode::ThreadSafe> BusEndpoint;
-	FMessageAddress PeerAddress;
-	double LastHelloTime = 0.0;
-
-	TArray<uint8> InBuffer;
-	TArray<uint8> OutBuffer;
-
-	bool bIsHost = false;
-	int32 HostPort = 0;
-	FString HostIp;
+	int32 LocalId = 0;
+	FString LocalName;
 	FString SessionCode;
-	FString RemoteAddress;	// guest: "ip:port" we connect to
+	bool bMessageBus = false;
+	bool bSyncEdits = true;
+	FString HostIp;
+	int32 HostPort = 0;
+	double PhaseStartTime = 0.0;
 
-	double StateStartTime = 0.0;
-	double LastReceiveTime = 0.0;
+	// Host
+	TUniquePtr<FCollabTcpListener> Listener;
+	TArray<FGuestLink> Guests;
+	int32 NextGuestId = 1;
+
+	// Guest
+	TUniquePtr<FCollabConnection> HostLink;
+	TSharedPtr<FCollabBusHub> BusHub;
+	double HostLastHeard = 0.0;
+	double LastHelloTime = 0.0;
+	bool bHelloSent = false;
+
+	/** Connections finishing a graceful close, with their deadline. */
+	TArray<TPair<TUniquePtr<FCollabConnection>, double>> Retired;
+
+	TMap<int32, FParticipant> Participants;
+	uint32 RosterVersion = 0;
+
+	FCollabLevelSync LevelSync;
+
+	// What we last told the others, to only send changes
 	double LastSendTime = 0.0;
+	double LastHeartbeatTime = 0.0;
+	double LastFingerprintTime = 0.0;
+	bool bCameraSent = false;
+	FVector LastSentCamLocation = FVector::ZeroVector;
+	FRotator LastSentCamRotation = FRotator::ZeroRotator;
+	float LastSentFov = 0.f;
+	bool bSelectionSent = false;
+	TArray<FString> LastSentSelection;
+	int32 LastSentFollow = -2;
+	bool bLastSentDiverged = false;
+	FString LastSentLevel;
 
-	// Peer presence
-	FString PeerName;
-	FString PeerLevel;
-	bool bLevelMismatch = false;
-	FVector PeerCamLocation = FVector::ZeroVector;
-	FRotator PeerCamRotation = FRotator::ZeroRotator;
-	float PeerCamFov = 90.f;
-	TArray<FString> PeerSelectionPaths;
+	// Divergence (guest)
+	int32 MismatchStreak = 0;
+	bool bDiverged = false;
+	bool bResyncPending = false;
+	FText EditWarning;
 
-	/** Last transform sent or received per actor path, so a received move is never echoed back. */
-	TMap<FString, FTransform> KnownTransforms;
-	TArray<TWeakObjectPtr<AActor>> PeerSelectedActors;
-	int32 PeerUnresolvedCount = 0;
-
-	// Viewport visuals (transient, never saved with the level)
+	int32 FollowedId = INDEX_NONE;
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, FColor> AppliedHighlights;
 	TWeakObjectPtr<UWorld> DrawnWorld;
-	TWeakObjectPtr<ACameraActor> PeerCameraActor;		// transient, selectable (preview inset), movement locked
-	bool bFollowingPeer = false;
-	bool bPeerCameraSpawned = false;					// spawned and not destroyed by us: if it's gone, the user deleted it
-	TStrongObjectPtr<UMaterialInstanceDynamic> PeerCameraMaterial;
-	FDelegateHandle DebugDrawHandle;
-	bool bPeerIsFollowingMe = false;
-	TArray<TWeakObjectPtr<UPrimitiveComponent>> HighlightedComponents;
+
 	FDelegateHandle WorldCleanupHandle;
 };

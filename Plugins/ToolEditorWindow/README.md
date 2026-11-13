@@ -1,67 +1,90 @@
 # Collab Presence
 
-Plugin Unreal Editor (C++) : deux level designers connectent leurs éditeurs en 10 secondes avec un lien d'invitation, et voient en direct **où l'autre regarde**, **ce qu'il a sélectionné** et **les objets qu'il déplace**.
+Plugin Unreal Editor (C++) : jusqu'à 8 level designers rejoignent la même session avec un lien d'invitation. Chacun voit **où les autres regardent**, **ce qu'ils sélectionnent**, et **le niveau reste identique pour tous** (déplacements, modifications, créations, suppressions, annulations).
 
 ## Besoin
 
-Pour travailler à deux sur un niveau, Unreal propose **Multi-User Editing**. Ce plugin synchronise tout, mais il demande un serveur dédié et une configuration réseau : 20 minutes de mise en place, souvent ratée. Sinon, on se rabat sur Discord avec des captures d'écran et « le truc là, près du mur ».
+Pour travailler à plusieurs sur un niveau, Unreal propose **Multi-User Editing**. Il est puissant, mais il demande un serveur dédié et une configuration réseau : 20 minutes de mise en place, souvent ratée. Sinon, on se rabat sur Discord avec des captures d'écran et « le truc là, près du mur ».
 
-Collab Presence fait seulement l'essentiel, sans serveur : **un bouton, un lien, connecté**.
+Collab Presence : **un bouton, un lien, connecté**. Pas de serveur à lancer.
 
 ## Installation
 
 1. Copier `Plugins/ToolEditorWindow` dans le dossier `Plugins/` du projet.
-2. Régénérer les fichiers du projet, puis compiler la cible Editor.
+2. Régénérer les fichiers du projet et compiler la cible Editor.
 3. Le plugin `UdpMessaging` doit être actif (il l'est par défaut).
 
-Testé sur Unreal Engine 5.8, Linux.
+Testé avec Unreal Engine 5.8 sous Linux. Le code n'utilise que des API multiplateformes, mais **la version Windows n'a pas encore été compilée ni testée** : à faire avant de la diffuser (voir « Limites »).
 
 ## Usage
 
-Ouvrir l'onglet **Collab Presence** : menu **Window → ToolEditorWindow**, ou le bouton du même nom dans la barre d'outils.
+Menu **Window → Collab Presence** (ou le bouton de la barre d'outils).
 
-| Hôte | Invité |
+| Hôte | Invités |
 |---|---|
-| Saisir son nom, puis **Créer une session** | Saisir son nom |
-| **Copier** le lien et l'envoyer | Coller le lien, puis **Rejoindre** |
+| **Host a session**, puis **Copy** le lien et l'envoyer | Coller le lien, puis **Join** |
 
-Deux transports possibles, au choix de l'hôte :
+Options de l'hôte, enregistrées dans *Editor Preferences → Plugins → Collab Presence* :
 
-- **TCP direct** (par défaut) : `udcollab://192.168.1.12:7777/K3F9`
-- **Message Bus d'Unreal** (case à cocher) : `udcollab://bus/K3F9`. Pas d'IP : les éditeurs du réseau local se trouvent tout seuls.
+- **Synchronize level edits** (activé par défaut). Le niveau reste identique pour tout le monde. Désactivé, c'est le mode **présence seule** : caméras et sélections uniquement, le niveau de personne n'est touché.
+- **Use Unreal's Message Bus**. Le lien devient `udcollab://bus/CODE`, sans IP : les éditeurs du réseau local se trouvent tout seuls. Sinon, c'est du TCP direct : `udcollab://192.168.1.12:7777/CODE`.
+- **Port**, et ton **nom** (par défaut, ton nom d'utilisateur système).
 
-L'invité n'a rien à choisir : c'est le lien qui indique le transport.
+### Dans la session
 
-### Une fois connectés
+- **Chaque participant a sa couleur.** Sa caméra (mesh + cône de vision) s'affiche avec son nom au-dessus, un texte 3D qui fait face à ta vue. Les objets qu'il sélectionne sont teintés de sa couleur.
+- **Sélectionner sa caméra** affiche l'aperçu de sa vue dans un coin du viewport. Elle ne peut pas être déplacée. **Suppr** la masque pour la session et **Ctrl+Z** la fait revenir.
+- **Follow** : ta vue suit la sienne, et il voit « follows your view ». **Go to** : ta vue va une fois à sa position.
+- **Modifications** (si la synchronisation est active) : tout passe par le système de transactions de l'éditeur, donc gizmo, panneau Details, création, suppression, copier-coller, **Ctrl+Z et Ctrl+Y**. Une modification reçue apparaît dans ton historique sous le nom « Collab: change by … ».
+- **Seul l'hôte enregistre le niveau.** Chez un invité, la sauvegarde du niveau de la session est bloquée : deux copies du même `.umap` enregistrées chacune de son côté feraient un conflit impossible à fusionner. Les modifications des invités arrivent chez l'hôte, qui enregistre et commit.
+- **Niveau qui diverge.** Toutes les 3 s, l'hôte envoie une empreinte de son niveau. Si celle d'un invité diffère deux fois de suite, l'invité voit « Your level no longer matches the host's » et un bouton **Resync from host**, qui remplace les acteurs différents par la version de l'hôte en une seule étape d'annulation.
 
-- **Caméra de l'autre** : une caméra bleue avec son nom au-dessus et son cône de vision.
-  - La **sélectionner** affiche l'aperçu de sa vue dans le coin du viewport.
-  - Elle est verrouillée : impossible de la déplacer.
-  - **Suppr** la supprime pour la session, **Ctrl+Z** la fait revenir.
-- **Sélection de l'autre** : les objets sélectionnés par l'autre sont teintés en bleu.
-- **Déplacements** : déplacer, tourner ou redimensionner un objet sélectionné le met à jour chez l'autre, dans les deux sens.
-- **Suivre sa vue** : ta vue suit la sienne en plein écran. L'autre voit « … suit ta vue ».
-- **Aller à sa caméra** : place ta vue une fois à l'endroit où il regarde.
+### Workflow conseillé
 
-Rien n'est sauvegardé dans le niveau : la caméra, la teinte et le nom sont temporaires. Seuls les déplacements d'objets sont de vraies modifications.
+1. Tout le monde part du **même commit** du niveau. Sinon, utiliser **Resync from host** après avoir rejoint.
+2. On travaille ensemble ; **l'hôte enregistre** et commit.
+3. Les invités quittent la session puis récupèrent le commit de l'hôte (`git pull`), sans enregistrer leur copie.
 
 ## Fonctionnement
 
-- Les messages sont en JSON (`hello`, `welcome`, `reject`, `state`, `bye`). Un message `state` part environ 10 fois par seconde dans chaque sens, avec la caméra, la sélection et les déplacements.
-- **TCP** : un socket non bloquant, lu à chaque frame de l'éditeur, sans thread. Chaque message est précédé de sa taille.
-- **Message Bus** : l'enveloppe `FCollabBusMessage` porte le code de session. L'invité diffuse son `hello` jusqu'à la réponse de l'hôte, puis tout passe en messages fiables.
-- Sans nouvelles de l'autre pendant 5 s, on le considère comme déconnecté.
+- **Messages JSON versionnés** (protocole v2) : `hello`, `welcome`, `reject`, `roster`, `state`, `edit`, `fp`, `resync`, `bye`. Une version différente est refusée avec un message clair.
+- **L'hôte sert de relais** : il reçoit la présence et les modifications de chaque invité et les renvoie aux autres. Il indique lui-même l'expéditeur de chaque message, donc un invité ne peut pas se faire passer pour un autre.
+- **Présence par différences** : la caméra et la sélection ne partent que si elles changent, plus un signal toutes les secondes. Sans nouvelles pendant 6 s, un participant est considéré comme déconnecté.
+- **Modifications** : chaque transaction de l'éditeur devient une opération (`move`, `props`, `spawn`, `delete`).
+  - Les propriétés circulent sous forme de texte exporté.
+  - Les acteurs créés circulent au format copier-coller (T3D), et gardent le même nom, donc le même chemin, partout.
+- **Transports** :
+  - **TCP** : sockets non bloquants lus à chaque frame, sans thread, avec fermeture propre pour que le dernier message arrive.
+  - **Message Bus** : `UdpMessaging`, messages fiables.
+- **Sécurité** :
+  - Code de session aléatoire de 8 caractères.
+  - Taille des messages limitée ; coordonnées NaN ou absurdes refusées.
+  - Un pair ne peut toucher **que les acteurs du niveau ouvert** : ni les assets, ni les autres mondes, ni les objets de l'éditeur.
+- **Rien d'affiché n'est sauvegardé** : caméras (acteurs `RF_Transient`), teintes (overlay éditeur) et noms (dessin 2D).
+
+## Tests
+
+10 tests d'automatisation Unreal (`Collab.*`) : protocole, session TCP en boucle locale (connexion, 3 participants, mauvais code, mauvaise version) et synchronisation du niveau (capture des transactions et du Ctrl+Z, création, suppression, propriétés, refus hors périmètre, empreinte).
+
+```
+Scripts/run-tests.sh  <UnrealEngine> <Projet.uproject>          # Linux
+Scripts\run-tests.bat <UnrealEngine> <Projet.uproject>          # Windows
+Scripts/run-e2e.sh    <UnrealEngine> <Projet.uproject> [--bus]  # 2 éditeurs, de bout en bout
+Scripts/run-visual.sh <UnrealEngine> <Projet.uproject>          # captures du rendu (GPU)
+```
+
+Le test de bout en bout lance un hôte et un invité dans deux processus séparés : divergence et resynchronisation, sauvegarde refusée chez l'invité, création, déplacements dans les deux sens, suppression. Il passe en TCP et par le Message Bus.
+
+On peut aussi les lancer depuis l'éditeur : *Tools → Session Frontend → Automation*, filtre « Collab ».
+Tests manuels à deux machines : [TESTS.md](TESTS.md).
 
 ## Limites connues
 
-- **Réseau local uniquement.** Le plugin ne traverse ni internet ni les box (NAT). Par internet, il faut un VPN (Tailscale, ZeroTier) avec le mode TCP. Le Message Bus a besoin du multicast, que Tailscale ne transmet pas.
-- **Pas chiffré.** Le code de session évite les erreurs de connexion, ce n'est pas une sécurité.
-- **Deux personnes par session.**
-- **Même niveau requis.** Si les niveaux diffèrent, un avertissement s'affiche et les objets introuvables sont ignorés.
-- **Seuls les objets sélectionnés** sont surveillés pour les déplacements. Un Ctrl+Z sur un objet non sélectionné ne sera envoyé que quand on le resélectionnera.
-- **Déplacements simultanés** du même objet : le dernier envoi l'emporte.
-- **Chez celui qui reçoit**, un déplacement ne passe pas dans l'historique d'annulation : il ne peut pas le défaire avec Ctrl+Z.
-- **TCP** : l'IP du lien est celle de la première carte réseau trouvée. Avec Docker ou un VPN, il peut falloir la corriger à la main.
+- **Windows** : pas encore compilé ni testé. Au premier « Host a session » en TCP, Windows demande d'autoriser l'éditeur dans le pare-feu.
+- **Réseau local uniquement** (pas de traversée de NAT). Par internet, passer par un VPN avec le mode TCP. Tailscale ou WireGuard **chiffrent** le trafic, ce que le plugin lui-même ne fait pas. Le Message Bus a besoin du multicast, que Tailscale ne transmet pas.
+- **Confiance** : un participant invité peut modifier tous les acteurs du niveau (c'est le but). N'invitez que vos collaborateurs.
+- **Modifications trop lourdes** (landscape sculpté, gros BSP, peinture de foliage) : elles ne sont pas envoyées. Les autres voient un avertissement et peuvent se resynchroniser ou recharger le niveau après la session.
+- **L'empreinte** compare l'existence, la classe et la position de chaque acteur, pas toutes ses propriétés. Un écart portant seulement sur une propriété n'est donc pas détecté.
+- **Acteurs non chargés** (cellules World Partition déchargées chez l'un) : les sélections et modifications qui les visent sont ignorées chez l'autre et comptées comme « not found here ».
+- **Même objet modifié en même temps** par deux personnes : la dernière modification l'emporte.
 - **Deux éditeurs sur le même PC** consomment beaucoup de mémoire vidéo : lancer le second avec `-ExecCmds="Scalability 0"`.
-
-Tests : voir [TESTS.md](TESTS.md).

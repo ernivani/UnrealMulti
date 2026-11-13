@@ -2,32 +2,23 @@
 
 #include "CollabSession.h"
 
-#include "CollabBusMessage.h"
-#include "MessageEndpoint.h"
-#include "MessageEndpointBuilder.h"
-
-#include "Common/TcpSocketBuilder.h"
-#include "Components/LineBatchComponent.h"
-#include "Dom/JsonObject.h"
-#include "Editor.h"
-#include "Engine/Selection.h"
-#include "Engine/World.h"
-#include "GameFramework/Actor.h"
-#include "Interfaces/IPv4/IPv4Endpoint.h"
-#include "LevelEditorViewport.h"
-#include "CanvasItem.h"
-#include "Components/StaticMeshComponent.h"
-#include "Debug/DebugDrawService.h"
-#include "Engine/Canvas.h"
-#include "Engine/Engine.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "CollabConnection.h"
+#include "CollabProtocol.h"
+#include "CollabSettings.h"
+#include "Components/LineBatchComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/TextRenderComponent.h"
+#include "Dom/JsonObject.h"
+#include "Editor.h"
+#include "Engine/Engine.h"
+#include "Engine/Selection.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "Interfaces/IPv4/IPv4Endpoint.h"
+#include "LevelEditorViewport.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "Serialization/JsonReader.h"
-#include "Serialization/JsonSerializer.h"
-#include "Serialization/JsonWriter.h"
-#include "Sockets.h"
 #include "SocketSubsystem.h"
 #include "Styling/StyleColors.h"
 
@@ -35,134 +26,73 @@ DEFINE_LOG_CATEGORY_STATIC(LogCollab, Log, All);
 
 #define LOCTEXT_NAMESPACE "CollabSession"
 
-namespace CollabSession
+namespace
 {
-	const TCHAR* LinkScheme = TEXT("udcollab://");
-	const TCHAR* BusLinkHost = TEXT("bus");
+	constexpr double SendInterval = 0.1;
+	constexpr double HeartbeatInterval = 1.0;
+	constexpr double PeerTimeout = 6.0;
+	constexpr double HandshakeTimeout = 5.0;
 	constexpr double BusDiscoveryTimeout = 8.0;
 	constexpr double BusHelloInterval = 1.0;
-	constexpr double SendInterval = 0.1;
-	constexpr double ConnectTimeout = 5.0;
-	constexpr double PeerTimeout = 5.0;
-	constexpr uint32 MaxMessageSize = 1024 * 1024;
-	constexpr int32 MaxPendingOutput = 64 * 1024;
-	constexpr uint32 DrawBatchId = 0xC0118AB0;
+	constexpr double FingerprintInterval = 3.0;
+	/** Fingerprints must differ this many times in a row: edits in flight make them differ briefly. */
+	constexpr int32 MismatchesBeforeWarning = 2;
+	/** Edit messages are split so none gets near the size limit. */
+	constexpr int32 OpsChunkBytes = 2 * 1024 * 1024;
+
+	constexpr uint32 DrawBatchBase = 0xC0110000;
 	constexpr float SelectionOverlayOpacity = 0.4f;
-	constexpr double MoveTolerance = 0.01;
-	constexpr float FollowSmoothing = 12.f;
 	constexpr float LabelHeight = 40.f;
 	const TCHAR* CameraMeshPath = TEXT("/Engine/EditorMeshes/Camera/SM_CineCam.SM_CineCam");
 	const TCHAR* CameraMaterialPath = TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial");
 	// Same offset UCineCameraComponent uses so the lens sits on the view point
 	const FTransform CameraMeshOffset(FRotator(0.f, 90.f, 0.f), FVector(-46.f, 0.f, -24.f));
 
-	ISocketSubsystem* GetSocketSubsystem()
+	FText Num(int32 Value)
 	{
-		return ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+		return FText::AsNumber(Value, &FNumberFormattingOptions::DefaultNoGrouping());
 	}
 
-	void DestroySocket(FSocket*& InSocket)
+	TArray<FString> ReadStringArray(const FJsonObject& Object, const TCHAR* Field, bool& bOutFound)
 	{
-		if (InSocket)
+		TArray<FString> Strings;
+		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+		bOutFound = Object.TryGetArrayField(Field, Values);
+		if (bOutFound)
 		{
-			InSocket->Close();
-			GetSocketSubsystem()->DestroySocket(InSocket);
-			InSocket = nullptr;
-		}
-	}
-
-	FString GenerateCode()
-	{
-		// No 0/O/1/I so the code can be read out loud
-		static const TCHAR Alphabet[] = TEXT("ABCDEFGHJKLMNPQRSTUVWXYZ23456789");
-		FString Code;
-		for (int32 Index = 0; Index < 4; ++Index)
-		{
-			Code.AppendChar(Alphabet[FMath::RandRange(0, UE_ARRAY_COUNT(Alphabet) - 2)]);
-		}
-		return Code;
-	}
-
-	FString GetLocalIp()
-	{
-		ISocketSubsystem* SocketSubsystem = GetSocketSubsystem();
-		TArray<TSharedPtr<FInternetAddr>> Addresses;
-		if (SocketSubsystem->GetLocalAdapterAddresses(Addresses))
-		{
-			for (const TSharedPtr<FInternetAddr>& Address : Addresses)
+			for (const TSharedPtr<FJsonValue>& Value : *Values)
 			{
-				if (Address.IsValid() && Address->GetProtocolType() == FNetworkProtocolTypes::IPv4)
+				FString String;
+				if (Value.IsValid() && Value->TryGetString(String))
 				{
-					const FString Ip = Address->ToString(false);
-					if (!Ip.StartsWith(TEXT("127.")))
-					{
-						return Ip;
-					}
+					Strings.Add(MoveTemp(String));
 				}
 			}
 		}
-
-		bool bCanBindAll = false;
-		return SocketSubsystem->GetLocalHostAddr(*GLog, bCanBindAll)->ToString(false);
+		return Strings;
 	}
 
-	FString ToJsonString(const TSharedRef<FJsonObject>& Message)
+	TSharedRef<FJsonObject> MakeHello(const FString& Code, const FString& Name, const FString& Level)
 	{
-		FString Json;
-		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Json);
-		FJsonSerializer::Serialize(Message, Writer);
-		return Json;
+		const TSharedRef<FJsonObject> Hello = CollabProtocol::MakeMessage(TEXT("hello"));
+		Hello->SetNumberField(TEXT("version"), CollabProtocol::Version);
+		Hello->SetStringField(TEXT("code"), Code);
+		Hello->SetStringField(TEXT("name"), Name);
+		Hello->SetStringField(TEXT("level"), Level);
+		return Hello;
 	}
-
-	bool ParseMessage(const FString& Json, TSharedPtr<FJsonObject>& OutMessage, FString& OutType)
-	{
-		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Json);
-		return FJsonSerializer::Deserialize(Reader, OutMessage) && OutMessage.IsValid() && OutMessage->TryGetStringField(TEXT("type"), OutType);
-	}
-
-	TSharedRef<FJsonObject> MakeTypedMessage(const TCHAR* Type)
-	{
-		const TSharedRef<FJsonObject> Message = MakeShared<FJsonObject>();
-		Message->SetStringField(TEXT("type"), Type);
-		return Message;
-	}
-
-	TArray<TSharedPtr<FJsonValue>> ToJsonArray(const FVector& Vector)
-	{
-		return { MakeShared<FJsonValueNumber>(Vector.X), MakeShared<FJsonValueNumber>(Vector.Y), MakeShared<FJsonValueNumber>(Vector.Z) };
-	}
-
-	bool ReadVector(const FJsonObject& Object, const TCHAR* Field, FVector& OutVector)
-	{
-		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-		if (!Object.TryGetArrayField(Field, Values) || Values->Num() != 3)
-		{
-			return false;
-		}
-		OutVector = FVector((*Values)[0]->AsNumber(), (*Values)[1]->AsNumber(), (*Values)[2]->AsNumber());
-		return true;
-	}
-}
-
-FLinearColor FCollabSession::GetPeerColor()
-{
-	// Blue, not orange: orange is the editor's own selection color
-	return FStyleColors::AccentBlue.GetSpecifiedColor();
 }
 
 FCollabSession::FCollabSession()
 {
-	LocalName = FPlatformProcess::UserName();
 	WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddRaw(this, &FCollabSession::OnWorldCleanup);
-	DebugDrawHandle = UDebugDrawService::Register(TEXT("Editor"), FDebugDrawDelegate::CreateRaw(this, &FCollabSession::DrawPeerLabel));
-	SetStatus(LOCTEXT("StatusIdle", "Pas de session."), EStatusKind::Info);
+	SetStatus(LOCTEXT("StatusIdle", "Not in a session."), EStatusKind::Info);
 }
 
 FCollabSession::~FCollabSession()
 {
+	Leave();
 	FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
-	UDebugDrawService::Unregister(DebugDrawHandle);
-	Disconnect();
 }
 
 TStatId FCollabSession::GetStatId() const
@@ -184,831 +114,1281 @@ void FCollabSession::SetStatus(const FText& Text, EStatusKind Kind)
 	}
 }
 
-bool FCollabSession::Host(int32 Port)
+FLinearColor FCollabSession::GetParticipantColor(int32 ParticipantId)
 {
-	Disconnect();
-
-	if (bUseMessageBus)
+	// Never orange: that's the editor's own selection color
+	const FSlateColor* Palette[] =
 	{
-		if (!OpenBusEndpoint())
+		&FStyleColors::AccentBlue, &FStyleColors::AccentGreen, &FStyleColors::AccentPurple, &FStyleColors::AccentPink,
+		&FStyleColors::AccentYellow, &FStyleColors::AccentRed, &FStyleColors::AccentBrown, &FStyleColors::AccentWhite,
+	};
+	return Palette[FMath::Abs(ParticipantId) % UE_ARRAY_COUNT(Palette)]->GetSpecifiedColor();
+}
+
+FString FCollabSession::SanitizeName(const FString& Name)
+{
+	FString Clean;
+	for (const TCHAR Char : Name.Left(32))
+	{
+		if (!FChar::IsControl(Char))
 		{
+			Clean.AppendChar(Char);
+		}
+	}
+	Clean.TrimStartAndEndInline();
+	return Clean.IsEmpty() ? TEXT("Anonymous") : Clean;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Session lifecycle
+
+bool FCollabSession::Host()
+{
+	Leave();
+
+	const UCollabSettings* Settings = GetDefault<UCollabSettings>();
+	LocalName = Settings->GetEffectiveName();
+	bMessageBus = Settings->bUseMessageBus;
+	bSyncEdits = Settings->bSyncLevelEdits;
+	SessionCode = CollabProtocol::GenerateSessionCode();
+
+	FText Error;
+	if (bMessageBus)
+	{
+		BusHub = FCollabBusHub::Open(SessionCode, Error);
+		if (!BusHub)
+		{
+			SetStatus(Error, EStatusKind::Error);
 			return false;
 		}
-		bBusSession = true;
-		bIsHost = true;
-		SessionCode = CollabSession::GenerateCode();
-		State = EState::Hosting;
-		SetStatus(LOCTEXT("WaitingGuestBus", "Session créée sur le Message Bus d'Unreal. En attente d'un invité sur le réseau local..."), EStatusKind::Info);
-		return true;
 	}
-
-	if (Port < 1024 || Port > 65535)
+	else
 	{
-		SetStatus(LOCTEXT("InvalidPort", "Port invalide : choisis un port entre 1024 et 65535."), EStatusKind::Error);
-		return false;
+		Listener = FCollabTcpListener::Listen(Settings->DefaultPort, Error);
+		if (!Listener)
+		{
+			SetStatus(Error, EStatusKind::Error);
+			return false;
+		}
+		HostIp = GetLocalIp();
+		HostPort = Settings->DefaultPort;
 	}
 
-	ListenSocket = FTcpSocketBuilder(TEXT("CollabListen"))
-		.AsReusable()
-		.AsNonBlocking()
-		.BoundToEndpoint(FIPv4Endpoint(FIPv4Address::Any, static_cast<uint16>(Port)))
-		.Listening(1)
-		.Build();
-
-	if (!ListenSocket)
-	{
-		SetStatus(FText::Format(LOCTEXT("PortBusy", "Impossible d'ouvrir le port {0} (déjà utilisé ?)."), FText::AsNumber(Port, &FNumberFormattingOptions::DefaultNoGrouping())), EStatusKind::Error);
-		return false;
-	}
-
-	bIsHost = true;
-	HostPort = Port;
-	HostIp = CollabSession::GetLocalIp();
-	SessionCode = CollabSession::GenerateCode();
-	State = EState::Hosting;
-	SetStatus(LOCTEXT("WaitingGuest", "Session créée. En attente d'un invité..."), EStatusKind::Info);
+	LocalId = 0;
+	NextGuestId = 1;
+	Phase = EPhase::Hosting;
+	PhaseStartTime = FPlatformTime::Seconds();
+	ResetLocalSendState();
+	LevelSync.SetCapturing(bSyncEdits);
+	++RosterVersion;
+	SetStatus(bMessageBus
+		? LOCTEXT("HostingBus", "Session open on the Message Bus. Waiting for guests on the local network...")
+		: LOCTEXT("HostingTcp", "Session open. Waiting for guests..."), EStatusKind::Info);
 	return true;
 }
 
 bool FCollabSession::Join(const FString& InviteLink)
 {
-	Disconnect();
+	Leave();
 
-	FString Link = InviteLink.TrimStartAndEnd();
-	if (!Link.RemoveFromStart(CollabSession::LinkScheme, ESearchCase::IgnoreCase))
+	CollabProtocol::FInviteLink Link;
+	FText Error;
+	if (!CollabProtocol::ParseInviteLink(InviteLink, Link, Error))
 	{
-		SetStatus(LOCTEXT("BadScheme", "Lien invalide : il doit commencer par udcollab://"), EStatusKind::Error);
+		SetStatus(Error, EStatusKind::Error);
 		return false;
 	}
 
-	FString AddressPart;
-	FString CodePart;
-	if (!Link.Split(TEXT("/"), &AddressPart, &CodePart) || CodePart.IsEmpty())
-	{
-		SetStatus(LOCTEXT("MissingCode", "Lien invalide : le code de session est manquant."), EStatusKind::Error);
-		return false;
-	}
+	LocalName = GetDefault<UCollabSettings>()->GetEffectiveName();
+	SessionCode = Link.Code;
+	bMessageBus = Link.bMessageBus;
 
-	if (AddressPart.Equals(CollabSession::BusLinkHost, ESearchCase::IgnoreCase))
+	if (bMessageBus)
 	{
-		if (!OpenBusEndpoint())
+		BusHub = FCollabBusHub::Open(SessionCode, Error);
+		if (!BusHub)
 		{
+			SetStatus(Error, EStatusKind::Error);
 			return false;
 		}
-		// No connection step: the hello is published on the bus until the host answers
-		bBusSession = true;
-		bIsHost = false;
-		SessionCode = CodePart.ToUpper();
-		State = EState::Handshaking;
-		StateStartTime = FPlatformTime::Seconds();
-		LastHelloTime = 0.0;
-		SetStatus(FText::Format(LOCTEXT("SearchingBus", "Recherche de la session {0} sur le réseau local..."), FText::FromString(SessionCode)), EStatusKind::Info);
-		return true;
+		SetStatus(FText::Format(LOCTEXT("SearchingBus", "Looking for session {0} on the local network..."), FText::FromString(SessionCode)), EStatusKind::Info);
 	}
-
-	FIPv4Endpoint Endpoint;
-	if (!FIPv4Endpoint::Parse(AddressPart, Endpoint) || Endpoint.Port == 0)
+	else
 	{
-		SetStatus(FText::Format(LOCTEXT("BadAddress", "Adresse invalide : « {0} » (attendu ip:port)."), FText::FromString(AddressPart)), EStatusKind::Error);
-		return false;
+		FIPv4Address Address;
+		FIPv4Address::Parse(Link.Address, Address);
+		HostLink = FCollabTcpConnection::ConnectTo(FIPv4Endpoint(Address, Link.Port), Error);
+		if (!HostLink)
+		{
+			SetStatus(Error, EStatusKind::Error);
+			return false;
+		}
+		SetStatus(FText::Format(LOCTEXT("Connecting", "Connecting to {0}..."), FText::FromString(HostLink->Describe())), EStatusKind::Info);
 	}
 
-	Socket = CollabSession::GetSocketSubsystem()->CreateSocket(NAME_Stream, TEXT("CollabClient"), FNetworkProtocolTypes::IPv4);
-	if (!Socket)
-	{
-		SetStatus(LOCTEXT("SocketFailed", "Impossible de créer le socket réseau."), EStatusKind::Error);
-		return false;
-	}
-	Socket->SetNonBlocking(true);
-	Socket->SetNoDelay(true);
-
-	RemoteAddress = AddressPart;
-	if (!Socket->Connect(*Endpoint.ToInternetAddr()))
-	{
-		Disconnect(FText::Format(LOCTEXT("ConnectFailed", "Impossible de joindre {0}."), FText::FromString(RemoteAddress)), EStatusKind::Error);
-		return false;
-	}
-
-	bIsHost = false;
-	SessionCode = CodePart.ToUpper();
-	State = EState::Connecting;
-	StateStartTime = FPlatformTime::Seconds();
-	SetStatus(FText::Format(LOCTEXT("Connecting", "Connexion à {0}..."), FText::FromString(RemoteAddress)), EStatusKind::Info);
+	Phase = EPhase::Joining;
+	PhaseStartTime = FPlatformTime::Seconds();
+	LastHelloTime = 0.0;
+	bHelloSent = false;
 	return true;
 }
 
-void FCollabSession::Disconnect(const FText& Reason, EStatusKind ReasonKind)
+void FCollabSession::Leave(const FText& Reason, EStatusKind ReasonKind)
 {
-	// Tell the peer right away instead of letting it wait for the 5 s timeout
-	if (State == EState::Connected)
+	if (Phase == EPhase::Idle)
 	{
-		SendJson(CollabSession::MakeTypedMessage(TEXT("bye")));
-		if (Socket)
+		if (!Reason.IsEmpty())
 		{
-			FlushOutgoing();
+			SetStatus(Reason, ReasonKind);
 		}
+		return;
 	}
 
-	BusEndpoint.Reset();
-	PeerAddress.Invalidate();
-	bBusSession = false;
+	// Tell the others right away instead of letting them wait for the timeout
+	if (IsInSession())
+	{
+		const TSharedRef<FJsonObject> Bye = CollabProtocol::MakeMessage(TEXT("bye"));
+		Bye->SetNumberField(TEXT("from"), LocalId);
+		Phase == EPhase::Hosting ? SendToGuests(Bye) : SendToHost(Bye);
+	}
 
-	CollabSession::DestroySocket(Socket);
-	CollabSession::DestroySocket(ListenSocket);
-	InBuffer.Reset();
-	OutBuffer.Reset();
-	ResetPeer();
-	ClearDrawing();
+	EnterIdle();
+	SetStatus(Reason.IsEmpty() ? LOCTEXT("StatusIdle", "Not in a session.") : Reason, Reason.IsEmpty() ? EStatusKind::Info : ReasonKind);
+}
 
-	State = EState::Idle;
-	bIsHost = false;
+void FCollabSession::EnterIdle()
+{
+	// Closed gracefully so a bye queued just before still arrives
+	for (FGuestLink& Link : Guests)
+	{
+		Retire(MoveTemp(Link.Connection));
+	}
+	Guests.Reset();
+	Retire(MoveTemp(HostLink));
+	Listener.Reset();
+	BusHub.Reset();
+
+	for (TPair<int32, FParticipant>& Entry : Participants)
+	{
+		DestroyParticipantVisuals(Entry.Value);
+	}
+	Participants.Reset();
+	ClearHighlights();
+
+	LevelSync.SetCapturing(false);
+	LevelSync.UnlockSaving();
+
+	Phase = EPhase::Idle;
+	FollowedId = INDEX_NONE;
+	bDiverged = false;
+	bResyncPending = false;
+	MismatchStreak = 0;
+	EditWarning = FText::GetEmpty();
 	SessionCode.Reset();
-	SetStatus(Reason.IsEmpty() ? LOCTEXT("StatusIdle", "Pas de session.") : Reason, Reason.IsEmpty() ? EStatusKind::Info : ReasonKind);
+	++RosterVersion;
 }
 
 FString FCollabSession::GetInviteLink() const
 {
-	if (!bIsHost || State == EState::Idle)
+	if (Phase != EPhase::Hosting)
 	{
 		return FString();
 	}
-	if (bBusSession)
-	{
-		return FString::Printf(TEXT("%s%s/%s"), CollabSession::LinkScheme, CollabSession::BusLinkHost, *SessionCode);
-	}
-	return FString::Printf(TEXT("%s%s:%d/%s"), CollabSession::LinkScheme, *HostIp, HostPort, *SessionCode);
+	CollabProtocol::FInviteLink Link;
+	Link.bMessageBus = bMessageBus;
+	Link.Address = HostIp;
+	Link.Port = static_cast<uint16>(HostPort);
+	Link.Code = SessionCode;
+	return CollabProtocol::MakeInviteLink(Link);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tick
 
 void FCollabSession::Tick(float DeltaTime)
 {
 	const double Now = FPlatformTime::Seconds();
 
-	const bool bExchanging = bBusSession ? TickBus(Now) : TickTcp(Now);
-	if (!bExchanging)
+	if (BusHub.IsValid())
 	{
-		return;
+		BusHub->Pump();
+	}
+	PumpRetired(Now);
+
+	switch (Phase)
+	{
+	case EPhase::Hosting:	TickHost(Now); break;
+	case EPhase::Joining:	TickJoining(Now); break;
+	case EPhase::Joined:	TickJoined(Now); break;
+	default: return;
 	}
 
-	if (State == EState::Handshaking)
+	if (IsInSession())
 	{
-		if (Now - StateStartTime > CollabSession::ConnectTimeout)
-		{
-			HandlePeerLost(LOCTEXT("HandshakeTimeout", "Pas de réponse pendant la vérification du code."));
-		}
-		return;
-	}
-
-	if (Now - LastReceiveTime > CollabSession::PeerTimeout)
-	{
-		HandlePeerLost(LOCTEXT("PeerTimeout", "Plus de nouvelles depuis 5 s : connexion perdue."));
-		return;
-	}
-
-	if (Now - LastSendTime >= CollabSession::SendInterval)
-	{
-		SendState();
-		LastSendTime = Now;
-	}
-
-	if (IsFollowingPeer())
-	{
-		FollowPeer(DeltaTime);
+		SendLocalState(Now);
+		FollowTick(DeltaTime);
+		UpdateLabels();
 	}
 }
 
-bool FCollabSession::TickTcp(double Now)
+void FCollabSession::TickHost(double Now)
 {
-	if (State == EState::Hosting)
+	// New links
+	if (Listener)
 	{
-		AcceptPendingConnection(Now);
+		while (TUniquePtr<FCollabConnection> Connection = Listener->Accept())
+		{
+			UE_LOG(LogCollab, Log, TEXT("Incoming connection from %s"), *Connection->Describe());
+			FGuestLink& Link = Guests.AddDefaulted_GetRef();
+			Link.Connection = MoveTemp(Connection);
+			Link.OpenedAt = Link.LastHeard = Now;
+		}
 	}
-	else if (State == EState::Connecting)
+	if (BusHub)
 	{
-		UpdateConnecting(Now);
+		for (const FMessageAddress& Sender : BusHub->TakeNewSenders())
+		{
+			FGuestLink& Link = Guests.AddDefaulted_GetRef();
+			Link.Connection = MakeUnique<FCollabBusConnection>(BusHub.ToSharedRef(), Sender);
+			Link.OpenedAt = Link.LastHeard = Now;
+		}
 	}
 
-	if (!Socket || (State != EState::Handshaking && State != EState::Connected))
+	// Pump every link; backward because links can be dropped while handling their messages
+	for (int32 Index = Guests.Num() - 1; Index >= 0; --Index)
 	{
-		return false;
+		TArray<FString> Messages;
+		const bool bAlive = Guests[Index].Connection->Update(Messages);
+		if (!Messages.IsEmpty())
+		{
+			Guests[Index].LastHeard = Now;
+		}
+
+		FCollabConnection* Connection = Guests[Index].Connection.Get();
+		for (const FString& Json : Messages)
+		{
+			HandleGuestMessage(Index, Json);
+			if (!Guests.IsValidIndex(Index) || Guests[Index].Connection.Get() != Connection)
+			{
+				break;
+			}
+		}
+		if (!Guests.IsValidIndex(Index) || Guests[Index].Connection.Get() != Connection)
+		{
+			continue;
+		}
+
+		const FGuestLink& Link = Guests[Index];
+		if (!bAlive)
+		{
+			DropGuest(Index, LOCTEXT("ConnectionClosed", "connection closed"));
+		}
+		else if (Link.Id == INDEX_NONE && Now - Link.OpenedAt > HandshakeTimeout)
+		{
+			DropGuest(Index, LOCTEXT("NoHello", "no hello"));
+		}
+		else if (Link.Id != INDEX_NONE && Now - Link.LastHeard > PeerTimeout)
+		{
+			DropGuest(Index, LOCTEXT("TimedOut", "no news for 6 s"));
+		}
 	}
 
-	if (!FlushOutgoing() || !ReceiveIncoming())
+	// Fingerprint so guests notice a divergence
+	if (bSyncEdits && Participants.Num() > 0 && Now - LastFingerprintTime >= FingerprintInterval)
 	{
-		HandlePeerLost(LOCTEXT("ConnectionClosed", "La connexion a été fermée."));
-		return false;
+		LastFingerprintTime = Now;
+		uint64 Hash = 0;
+		int32 Count = 0;
+		FCollabLevelSync::ComputeFingerprint(GetEditorWorld(), Hash, Count);
+		const TSharedRef<FJsonObject> Fingerprint = CollabProtocol::MakeMessage(TEXT("fp"));
+		// As a string: JSON numbers lose 64-bit precision
+		Fingerprint->SetStringField(TEXT("hash"), LexToString(Hash));
+		Fingerprint->SetNumberField(TEXT("count"), Count);
+		SendToGuests(Fingerprint);
 	}
-
-	// A message may have closed the connection (reject, bad code...)
-	return Socket != nullptr;
 }
 
-bool FCollabSession::TickBus(double Now)
+void FCollabSession::TickJoining(double Now)
 {
-	// Local copy: a handler may end the session (and drop the endpoint) while the inbox is processed
-	const TSharedPtr<FMessageEndpoint, ESPMode::ThreadSafe> Endpoint = BusEndpoint;
-	if (!Endpoint.IsValid())
+	const double Timeout = bMessageBus ? BusDiscoveryTimeout : HandshakeTimeout;
+	if (Now - PhaseStartTime > Timeout)
 	{
-		return false;
-	}
-	Endpoint->ProcessInbox();
-	if (!BusEndpoint.IsValid())
-	{
-		return false;
+		Leave(bMessageBus
+			? FText::Format(LOCTEXT("BusNotFound", "No session {0} found on the local network (wrong code, session closed, or another network?)."), FText::FromString(SessionCode))
+			: LOCTEXT("ConnectTimeout", "The host didn't answer within 5 s (wrong address, session closed or firewall?)."),
+			EStatusKind::Error);
+		return;
 	}
 
-	if (State == EState::Handshaking && !bIsHost)
+	if (bMessageBus && !HostLink)
 	{
-		if (Now - StateStartTime > CollabSession::BusDiscoveryTimeout)
+		// Lock onto the editor that answers our hello; any other sender of this code is ignored
+		for (const FMessageAddress& Sender : BusHub->TakeNewSenders())
 		{
-			Disconnect(FText::Format(LOCTEXT("BusNotFound", "Aucune session {0} trouvée sur le réseau local (code faux, session fermée ou autre réseau ?)."), FText::FromString(SessionCode)), EStatusKind::Error);
-			return false;
+			TArray<FString> Messages;
+			BusHub->TakeMessages(Sender, Messages);
+			const bool bFromHost = Messages.ContainsByPredicate([](const FString& Json)
+			{
+				FString Type;
+				return CollabProtocol::ParseMessage(Json, Type) && (Type == TEXT("welcome") || Type == TEXT("reject"));
+			});
+			if (!bFromHost)
+			{
+				BusHub->Forget(Sender);
+				continue;
+			}
+
+			HostLink = MakeUnique<FCollabBusConnection>(BusHub.ToSharedRef(), Sender);
+			for (const FString& Json : Messages)
+			{
+				HandleHostMessage(Json);
+				if (Phase == EPhase::Idle)
+				{
+					return;
+				}
+			}
+			break;
 		}
-		// Editors take a moment to discover each other on the bus: repeat the hello until the host answers
-		if (Now - LastHelloTime >= CollabSession::BusHelloInterval)
+
+		// Editors take a moment to discover each other: repeat the hello until someone answers
+		if (!HostLink && Now - LastHelloTime >= BusHelloInterval)
 		{
-			SendHello();
 			LastHelloTime = Now;
+			BusHub->Publish(CollabProtocol::ToJsonString(MakeHello(SessionCode, LocalName, GetLocalLevelName())));
 		}
-		return false;
+		return;
 	}
 
-	return State == EState::Connected;
-}
-
-bool FCollabSession::OpenBusEndpoint()
-{
-	BusEndpoint = FMessageEndpointBuilder(TEXT("CollabPresence"))
-		.Handling<FCollabBusMessage>(this, &FCollabSession::HandleBusMessage)
-		.WithInbox()
-		.Build();
-
-	if (!BusEndpoint.IsValid())
-	{
-		SetStatus(LOCTEXT("NoBus", "Message Bus indisponible : active le plugin UdpMessaging."), EStatusKind::Error);
-		return false;
-	}
-
-	BusEndpoint->Subscribe<FCollabBusMessage>();
-	PeerAddress.Invalidate();
-	return true;
-}
-
-void FCollabSession::HandleBusMessage(const FCollabBusMessage& Message, const TSharedRef<IMessageContext, ESPMode::ThreadSafe>& Context)
-{
-	const FMessageAddress& Sender = Context->GetSender();
-	if (!BusEndpoint.IsValid() || Sender == BusEndpoint->GetAddress() || !Message.SessionCode.Equals(SessionCode, ESearchCase::IgnoreCase))
+	if (!HostLink)
 	{
 		return;
 	}
 
-	TSharedPtr<FJsonObject> Json;
-	FString Type;
-	if (!CollabSession::ParseMessage(Message.Json, Json, Type))
-	{
-		UE_LOG(LogCollab, Warning, TEXT("Message illisible ignoré : %s"), *Message.Json.Left(200));
-		return;
-	}
+	TArray<FString> Messages;
+	const bool bAlive = HostLink->Update(Messages);
 
-	if (!PeerAddress.IsValid())
+	// Its last words first: a refusal explains itself better than "connection closed"
+	for (const FString& Json : Messages)
 	{
-		// Lock onto the first editor that opens the session: its hello (host side) or welcome (guest side)
-		const bool bOpensSession = bIsHost ? (Type == TEXT("hello") && State == EState::Hosting) : (Type == TEXT("welcome"));
-		if (!bOpensSession)
+		HandleHostMessage(Json);
+		if (Phase == EPhase::Idle)
 		{
 			return;
 		}
-		PeerAddress = Sender;
-		if (bIsHost)
-		{
-			State = EState::Handshaking;
-			StateStartTime = FPlatformTime::Seconds();
-		}
 	}
-	else if (Sender != PeerAddress)
+
+	if (!bAlive)
 	{
-		// One guest per session
+		Leave(FText::Format(LOCTEXT("Refused", "Could not reach {0}: connection refused (session closed, wrong port or firewall?)."), FText::FromString(HostLink->Describe())), EStatusKind::Error);
 		return;
 	}
 
-	LastReceiveTime = FPlatformTime::Seconds();
-	DispatchMessage(Type, *Json);
+	if (Phase == EPhase::Joining && HostLink->IsReady() && !bHelloSent)
+	{
+		bHelloSent = true;
+		SetStatus(LOCTEXT("CheckingCode", "Connected, checking the session code..."), EStatusKind::Info);
+		HostLink->Send(CollabProtocol::ToJsonString(MakeHello(SessionCode, LocalName, GetLocalLevelName())));
+	}
 }
 
-void FCollabSession::AcceptPendingConnection(double Now)
+void FCollabSession::TickJoined(double Now)
 {
-	bool bHasPendingConnection = false;
-	if (!ListenSocket || Socket || !ListenSocket->HasPendingConnection(bHasPendingConnection) || !bHasPendingConnection)
+	TArray<FString> Messages;
+	const bool bAlive = HostLink && HostLink->Update(Messages);
+
+	if (!Messages.IsEmpty())
+	{
+		HostLastHeard = Now;
+	}
+	// Its last words first: "the host closed the session" beats "connection closed"
+	for (const FString& Json : Messages)
+	{
+		HandleHostMessage(Json);
+		if (Phase != EPhase::Joined)
+		{
+			return;
+		}
+	}
+
+	if (!bAlive)
+	{
+		Leave(LOCTEXT("HostGone", "Disconnected: the connection to the host was closed."), EStatusKind::Error);
+		return;
+	}
+
+	if (Now - HostLastHeard > PeerTimeout)
+	{
+		Leave(LOCTEXT("HostTimeout", "Disconnected: no news from the host for 6 s."), EStatusKind::Error);
+	}
+}
+
+void FCollabSession::SendToHost(const TSharedRef<FJsonObject>& Message)
+{
+	if (HostLink)
+	{
+		HostLink->Send(CollabProtocol::ToJsonString(Message));
+	}
+}
+
+void FCollabSession::SendToGuest(FGuestLink& Link, const TSharedRef<FJsonObject>& Message)
+{
+	Link.Connection->Send(CollabProtocol::ToJsonString(Message));
+}
+
+void FCollabSession::SendToGuests(const TSharedRef<FJsonObject>& Message, int32 ExceptId)
+{
+	FString Json;
+	for (FGuestLink& Link : Guests)
+	{
+		if (Link.Id != INDEX_NONE && Link.Id != ExceptId)
+		{
+			if (Json.IsEmpty())
+			{
+				Json = CollabProtocol::ToJsonString(Message);
+			}
+			Link.Connection->Send(Json);
+		}
+	}
+}
+
+void FCollabSession::SendOps(const TCHAR* Type, const TArray<TSharedPtr<FJsonValue>>& Ops, FGuestLink* OnlyTo)
+{
+	int32 Start = 0;
+	while (Start < Ops.Num())
+	{
+		// Split by size (spawn ops carry whole actors) and by count
+		int32 End = Start;
+		int32 Bytes = 0;
+		while (End < Ops.Num() && End - Start < CollabProtocol::MaxOpsPerMessage && (End == Start || Bytes < OpsChunkBytes))
+		{
+			const TSharedPtr<FJsonObject>* Op = nullptr;
+			FString Text;
+			if (Ops[End]->TryGetObject(Op) && (*Op)->TryGetStringField(TEXT("t3d"), Text))
+			{
+				Bytes += Text.Len();
+			}
+			Bytes += 256;
+			++End;
+		}
+
+		const TSharedRef<FJsonObject> Message = CollabProtocol::MakeMessage(Type);
+		Message->SetNumberField(TEXT("from"), LocalId);
+		Message->SetArrayField(TEXT("ops"), TArray<TSharedPtr<FJsonValue>>(Ops.GetData() + Start, End - Start));
+
+		if (OnlyTo)
+		{
+			SendToGuest(*OnlyTo, Message);
+		}
+		else if (Phase == EPhase::Hosting)
+		{
+			SendToGuests(Message);
+		}
+		else
+		{
+			SendToHost(Message);
+		}
+		Start = End;
+	}
+}
+
+void FCollabSession::Retire(TUniquePtr<FCollabConnection> Connection)
+{
+	if (Connection)
+	{
+		Connection->BeginClose();
+		Retired.Emplace(MoveTemp(Connection), FPlatformTime::Seconds() + 2.0);
+	}
+}
+
+void FCollabSession::PumpRetired(double Now)
+{
+	for (int32 Index = Retired.Num() - 1; Index >= 0; --Index)
+	{
+		TArray<FString> Ignored;
+		if (!Retired[Index].Key->Update(Ignored) || Now > Retired[Index].Value)
+		{
+			Retired.RemoveAt(Index);
+		}
+	}
+}
+
+void FCollabSession::DropGuest(int32 LinkIndex, const FText& Reason)
+{
+	const int32 Id = Guests[LinkIndex].Id;
+	Guests.RemoveAt(LinkIndex);
+	if (Id == INDEX_NONE)
 	{
 		return;
 	}
 
-	Socket = ListenSocket->Accept(TEXT("CollabPeer"));
-	if (!Socket)
-	{
-		return;
-	}
-
-	Socket->SetNonBlocking(true);
-	Socket->SetNoDelay(true);
-	InBuffer.Reset();
-	OutBuffer.Reset();
-	State = EState::Handshaking;
-	StateStartTime = Now;
-	LastReceiveTime = Now;
-	SetStatus(LOCTEXT("GuestArriving", "Un invité se connecte..."), EStatusKind::Info);
+	const FParticipant* Participant = Participants.Find(Id);
+	const FText Who = Participant ? FText::FromString(Participant->Name) : LOCTEXT("AGuest", "A guest");
+	RemoveParticipant(Id);
+	SendToGuests(MakeRoster());
+	SetStatus(Reason.IsEmpty()
+		? FText::Format(LOCTEXT("GuestLeft", "{0} left the session."), Who)
+		: FText::Format(LOCTEXT("GuestLost", "{0} disconnected ({1})."), Who, Reason), EStatusKind::Warning);
 }
 
-void FCollabSession::UpdateConnecting(double Now)
+// ---------------------------------------------------------------------------------------------------------------------
+// Host side
+
+TSharedRef<FJsonObject> FCollabSession::MakeRoster() const
 {
-	if (Socket->GetConnectionState() == SCS_ConnectionError)
+	TArray<TSharedPtr<FJsonValue>> Peers;
+	const auto AddPeer = [&Peers](int32 Id, const FString& Name, const FString& Level)
 	{
-		Disconnect(FText::Format(LOCTEXT("Refused", "Impossible de joindre {0} : connexion refusée (session fermée ou mauvais port ?)."), FText::FromString(RemoteAddress)), EStatusKind::Error);
-		return;
+		const TSharedRef<FJsonObject> Peer = MakeShared<FJsonObject>();
+		Peer->SetNumberField(TEXT("id"), Id);
+		Peer->SetStringField(TEXT("name"), Name);
+		Peer->SetStringField(TEXT("level"), Level);
+		Peers.Add(MakeShared<FJsonValueObject>(Peer));
+	};
+
+	AddPeer(LocalId, LocalName, GetLocalLevelName());
+	for (const TPair<int32, FParticipant>& Entry : Participants)
+	{
+		AddPeer(Entry.Key, Entry.Value.Name, Entry.Value.Level);
 	}
 
-	// A non-blocking connect is complete once the socket becomes writable
-	if (Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::Zero()))
-	{
-		InBuffer.Reset();
-		OutBuffer.Reset();
-		State = EState::Handshaking;
-		StateStartTime = Now;
-		LastReceiveTime = Now;
-		SetStatus(LOCTEXT("CheckingCode", "Connecté, vérification du code..."), EStatusKind::Info);
-		SendHello();
-		return;
-	}
-
-	if (Now - StateStartTime > CollabSession::ConnectTimeout)
-	{
-		Disconnect(FText::Format(LOCTEXT("ConnectTimeout", "Impossible de joindre {0} : pas de réponse après 5 s."), FText::FromString(RemoteAddress)), EStatusKind::Error);
-	}
+	const TSharedRef<FJsonObject> Roster = CollabProtocol::MakeMessage(TEXT("roster"));
+	Roster->SetArrayField(TEXT("peers"), Peers);
+	return Roster;
 }
 
-void FCollabSession::HandlePeerLost(const FText& Reason)
+void FCollabSession::RejectGuest(FGuestLink& Link, const TCHAR* Kind, const FString& Reason)
 {
-	if (bIsHost)
-	{
-		// Keep the session open so the guest can come back with the same link
-		const FText Who = PeerName.IsEmpty() ? LOCTEXT("TheGuest", "L'invité") : FText::FromString(PeerName);
-		CollabSession::DestroySocket(Socket);
-		PeerAddress.Invalidate();
-		InBuffer.Reset();
-		OutBuffer.Reset();
-		ResetPeer();
-		ClearDrawing();
-		State = EState::Hosting;
-		SetStatus(FText::Format(LOCTEXT("GuestLeft", "{0} s'est déconnecté ({1}). En attente d'un invité..."), Who, Reason), EStatusKind::Warning);
-	}
-	else
-	{
-		Disconnect(FText::Format(LOCTEXT("Disconnected", "Déconnecté : {0}"), Reason), EStatusKind::Error);
-	}
+	const TSharedRef<FJsonObject> Reject = CollabProtocol::MakeMessage(TEXT("reject"));
+	Reject->SetStringField(TEXT("kind"), Kind);
+	Reject->SetStringField(TEXT("reason"), Reason);
+	SendToGuest(Link, Reject);
 }
 
-void FCollabSession::SendJson(const TSharedRef<FJsonObject>& Message)
+void FCollabSession::AcceptGuest(FGuestLink& Link, const FJsonObject& Hello)
 {
-	if (!bBusSession)
-	{
-		QueueMessage(Message);
-		return;
-	}
-	if (!BusEndpoint.IsValid())
-	{
-		return;
-	}
+	FString Name;
+	FString Level;
+	Hello.TryGetStringField(TEXT("name"), Name);
+	Hello.TryGetStringField(TEXT("level"), Level);
 
-	FCollabBusMessage* Envelope = FMessageEndpoint::MakeMessage<FCollabBusMessage>();
-	Envelope->SessionCode = SessionCode;
-	Envelope->Json = CollabSession::ToJsonString(Message);
+	Link.Id = NextGuestId++;
+	const FString CleanName = SanitizeName(Name);
+	AddParticipant(Link.Id, CleanName, Level);
 
-	if (PeerAddress.IsValid())
+	const TSharedRef<FJsonObject> Welcome = MakeRoster();
+	Welcome->SetStringField(TEXT("type"), TEXT("welcome"));
+	Welcome->SetNumberField(TEXT("version"), CollabProtocol::Version);
+	Welcome->SetNumberField(TEXT("id"), Link.Id);
+	Welcome->SetBoolField(TEXT("edits"), bSyncEdits);
+	SendToGuest(Link, Welcome);
+
+	// The newcomer needs everyone's current presence (ours is resent in full next tick), the others the new roster
+	bCameraSent = bSelectionSent = false;
+	LastSentFollow = -2;
+	LastSentLevel.Reset();
+	for (const TPair<int32, FParticipant>& Entry : Participants)
 	{
-		// Reliable: a lost state could drop an object move
-		BusEndpoint->Send(Envelope, FCollabBusMessage::StaticStruct(), EMessageFlags::Reliable, nullptr, TArray<FMessageAddress>{ PeerAddress }, FTimespan::Zero(), FDateTime::MaxValue());
+		if (Entry.Key != Link.Id)
+		{
+			SendToGuest(Link, MakeFullState(Entry.Value));
+		}
 	}
-	else
-	{
-		// No peer yet (guest looking for the host): broadcast on the LAN
-		BusEndpoint->Publish(Envelope);
-	}
+	SendToGuests(MakeRoster(), Link.Id);
+
+	SetStatus(FText::Format(LOCTEXT("GuestJoined", "{0} joined the session."), FText::FromString(CleanName)), EStatusKind::Ok);
 }
 
-void FCollabSession::QueueMessage(const TSharedRef<FJsonObject>& Message)
+void FCollabSession::HandleGuestMessage(int32 LinkIndex, const FString& Json)
 {
-	const FString Json = CollabSession::ToJsonString(Message);
-	const FTCHARToUTF8 Utf8(*Json);
-	const uint32 Length = static_cast<uint32>(Utf8.Length());
-	OutBuffer.Add(static_cast<uint8>(Length));
-	OutBuffer.Add(static_cast<uint8>(Length >> 8));
-	OutBuffer.Add(static_cast<uint8>(Length >> 16));
-	OutBuffer.Add(static_cast<uint8>(Length >> 24));
-	OutBuffer.Append(reinterpret_cast<const uint8*>(Utf8.Get()), Length);
-}
-
-bool FCollabSession::FlushOutgoing()
-{
-	if (!Socket)
-	{
-		return true;
-	}
-	while (OutBuffer.Num() > 0)
-	{
-		int32 BytesSent = 0;
-		if (!Socket->Send(OutBuffer.GetData(), OutBuffer.Num(), BytesSent))
-		{
-			// Kernel buffer full: try again next tick
-			return CollabSession::GetSocketSubsystem()->GetLastErrorCode() == SE_EWOULDBLOCK;
-		}
-		if (BytesSent <= 0)
-		{
-			return true;
-		}
-		OutBuffer.RemoveAt(0, BytesSent, EAllowShrinking::No);
-	}
-	return true;
-}
-
-bool FCollabSession::ReceiveIncoming()
-{
-	uint8 Chunk[16 * 1024];
-	for (;;)
-	{
-		int32 BytesRead = 0;
-		// Returns false when the peer closed the connection or on a real error
-		if (!Socket->Recv(Chunk, sizeof(Chunk), BytesRead))
-		{
-			return false;
-		}
-		if (BytesRead == 0)
-		{
-			break;
-		}
-		InBuffer.Append(Chunk, BytesRead);
-		LastReceiveTime = FPlatformTime::Seconds();
-	}
-
-	while (InBuffer.Num() >= 4)
-	{
-		const uint32 Length = InBuffer[0] | (InBuffer[1] << 8) | (InBuffer[2] << 16) | (static_cast<uint32>(InBuffer[3]) << 24);
-		if (Length > CollabSession::MaxMessageSize)
-		{
-			UE_LOG(LogCollab, Warning, TEXT("Message de %u octets refusé : le pair ne parle pas le même protocole."), Length);
-			return false;
-		}
-		if (InBuffer.Num() < static_cast<int32>(4 + Length))
-		{
-			break;
-		}
-
-		const FUTF8ToTCHAR Converted(reinterpret_cast<const ANSICHAR*>(InBuffer.GetData() + 4), Length);
-		const FString Json(Converted.Length(), Converted.Get());
-		InBuffer.RemoveAt(0, 4 + Length, EAllowShrinking::No);
-
-		HandleMessage(Json);
-		if (!Socket)
-		{
-			break;
-		}
-	}
-	return true;
-}
-
-void FCollabSession::HandleMessage(const FString& Json)
-{
-	TSharedPtr<FJsonObject> Message;
 	FString Type;
-	if (!CollabSession::ParseMessage(Json, Message, Type))
+	const TSharedPtr<FJsonObject> Message = CollabProtocol::ParseMessage(Json, Type);
+	if (!Message)
 	{
-		UE_LOG(LogCollab, Warning, TEXT("Message illisible ignoré : %s"), *Json.Left(200));
+		UE_LOG(LogCollab, Warning, TEXT("Ignored a malformed message from %s"), *Guests[LinkIndex].Connection->Describe());
 		return;
 	}
-	DispatchMessage(Type, *Message);
+
+	FGuestLink& Link = Guests[LinkIndex];
+
+	if (Type == TEXT("hello"))
+	{
+		if (Link.Id != INDEX_NONE)
+		{
+			// Our welcome got lost on the bus and the guest is still asking
+			const TSharedRef<FJsonObject> Welcome = MakeRoster();
+			Welcome->SetStringField(TEXT("type"), TEXT("welcome"));
+			Welcome->SetNumberField(TEXT("version"), CollabProtocol::Version);
+			Welcome->SetNumberField(TEXT("id"), Link.Id);
+			Welcome->SetBoolField(TEXT("edits"), bSyncEdits);
+			SendToGuest(Link, Welcome);
+			return;
+		}
+
+		int32 Version = 0;
+		FString Code;
+		Message->TryGetNumberField(TEXT("version"), Version);
+		Message->TryGetStringField(TEXT("code"), Code);
+
+		if (Version != CollabProtocol::Version)
+		{
+			RejectGuest(Link, TEXT("version"), FString::Printf(TEXT("the host runs Collab Presence protocol %d, you run %d. Update the plugin on both sides"), CollabProtocol::Version, Version));
+		}
+		else if (!CollabProtocol::CodesMatch(Code, SessionCode))
+		{
+			RejectGuest(Link, TEXT("code"), TEXT("wrong session code"));
+		}
+		else if (Participants.Num() + 1 >= CollabProtocol::MaxParticipants)
+		{
+			RejectGuest(Link, TEXT("full"), FString::Printf(TEXT("the session is full (%d people)"), CollabProtocol::MaxParticipants));
+		}
+		else
+		{
+			AcceptGuest(Link, *Message);
+			return;
+		}
+
+		// Rejected: the link closes gracefully so the reject reaches the guest
+		Retire(MoveTemp(Link.Connection));
+		Guests.RemoveAt(LinkIndex);
+		return;
+	}
+
+	// Anything else needs an accepted guest
+	if (Link.Id == INDEX_NONE)
+	{
+		return;
+	}
+	const int32 GuestId = Link.Id;
+	FParticipant* Participant = Participants.Find(GuestId);
+	if (!Participant)
+	{
+		return;
+	}
+	Participant->LastHeard = FPlatformTime::Seconds();
+
+	// The host decides who a message is from: a guest can't speak for someone else
+	Message->SetNumberField(TEXT("from"), GuestId);
+
+	if (Type == TEXT("state"))
+	{
+		ApplyState(*Participant, *Message);
+		SendToGuests(Message.ToSharedRef(), GuestId);
+	}
+	else if (Type == TEXT("edit"))
+	{
+		if (bSyncEdits)
+		{
+			ApplyEdit(*Message, GuestId);
+			SendToGuests(Message.ToSharedRef(), GuestId);
+		}
+	}
+	else if (Type == TEXT("resync_request"))
+	{
+		const TSharedPtr<FJsonObject>* Actors = nullptr;
+		if (bSyncEdits && Message->TryGetObjectField(TEXT("actors"), Actors))
+		{
+			TMap<FString, uint32> GuestHashes;
+			for (const auto& Entry : (*Actors)->Values)
+			{
+				double Hash = 0.0;
+				if (Entry.Value.IsValid() && Entry.Value->TryGetNumber(Hash))
+				{
+					GuestHashes.Add(FString(*Entry.Key), static_cast<uint32>(Hash));
+				}
+			}
+			const FString Name = Participant->Name;
+			const TArray<TSharedPtr<FJsonValue>> Ops = LevelSync.BuildResyncOps(GetEditorWorld(), GuestHashes);
+			SendOps(TEXT("resync"), Ops, &Link);
+			const TSharedRef<FJsonObject> Done = CollabProtocol::MakeMessage(TEXT("resync_done"));
+			Done->SetNumberField(TEXT("count"), Ops.Num());
+			SendToGuest(Link, Done);
+			UE_LOG(LogCollab, Log, TEXT("Resynchronized %s: %d changes"), *Name, Ops.Num());
+		}
+	}
+	else if (Type == TEXT("bye"))
+	{
+		DropGuest(LinkIndex, FText::GetEmpty());
+	}
 }
 
-void FCollabSession::DispatchMessage(const FString& Type, const FJsonObject& Message)
+// ---------------------------------------------------------------------------------------------------------------------
+// Guest side
+
+void FCollabSession::HandleHostMessage(const FString& Json)
 {
-	if (Type == TEXT("hello") && bIsHost && State == EState::Handshaking)
+	FString Type;
+	const TSharedPtr<FJsonObject> Message = CollabProtocol::ParseMessage(Json, Type);
+	if (!Message)
 	{
-		HandleHello(Message);
+		UE_LOG(LogCollab, Warning, TEXT("Ignored a malformed message from the host."));
+		return;
 	}
-	else if (Type == TEXT("hello") && bIsHost && State == EState::Connected)
+
+	if (Type == TEXT("welcome"))
 	{
-		// Our welcome got lost and the guest is still asking
-		SendWelcome();
+		if (Phase != EPhase::Joining)
+		{
+			return;
+		}
+		int32 Version = 0;
+		int32 Id = INDEX_NONE;
+		Message->TryGetNumberField(TEXT("version"), Version);
+		Message->TryGetNumberField(TEXT("id"), Id);
+		if (Version != CollabProtocol::Version || Id <= 0)
+		{
+			Leave(FText::Format(LOCTEXT("VersionMismatch", "The host runs Collab Presence protocol {0}, you run {1}. Update the plugin on both sides."), Num(Version), Num(CollabProtocol::Version)), EStatusKind::Error);
+			return;
+		}
+
+		LocalId = Id;
+		bSyncEdits = true;
+		Message->TryGetBoolField(TEXT("edits"), bSyncEdits);
+		Phase = EPhase::Joined;
+		HostLastHeard = FPlatformTime::Seconds();
+		ResetLocalSendState();
+		ApplyRoster(*Message);
+
+		LevelSync.SetCapturing(bSyncEdits);
+		if (bSyncEdits)
+		{
+			// Two people saving their own copy of the same .umap is a conflict nobody can merge
+			LevelSync.LockSaving(GetEditorWorld());
+		}
+
+		const FParticipant* HostParticipant = Participants.Find(0);
+		SetStatus(FText::Format(LOCTEXT("Joined", "Connected to {0}'s session."), FText::FromString(HostParticipant ? HostParticipant->Name : FString())), EStatusKind::Ok);
+		return;
 	}
-	else if (Type == TEXT("welcome") && !bIsHost && State == EState::Handshaking)
-	{
-		HandleWelcome(Message);
-	}
-	else if (Type == TEXT("reject") && !bIsHost)
+
+	if (Type == TEXT("reject"))
 	{
 		FString Reason;
-		Message.TryGetStringField(TEXT("reason"), Reason);
-		Disconnect(FText::Format(LOCTEXT("Rejected", "Refusé par l'hôte : {0}"), FText::FromString(Reason)), EStatusKind::Error);
-	}
-	else if (Type == TEXT("bye") && State == EState::Connected)
-	{
-		HandlePeerLost(LOCTEXT("PeerLeft", "il a fermé la session"));
-	}
-	else if (Type == TEXT("state") && State == EState::Connected)
-	{
-		HandleState(Message);
-	}
-}
-
-void FCollabSession::HandleHello(const FJsonObject& Message)
-{
-	FString Code;
-	FString Name;
-	FString Level;
-	Message.TryGetStringField(TEXT("code"), Code);
-	Message.TryGetStringField(TEXT("name"), Name);
-	Message.TryGetStringField(TEXT("level"), Level);
-
-	if (!Code.Equals(SessionCode, ESearchCase::IgnoreCase))
-	{
-		const TSharedRef<FJsonObject> Reject = CollabSession::MakeTypedMessage(TEXT("reject"));
-		Reject->SetStringField(TEXT("reason"), TEXT("mauvais code de session"));
-		SendJson(Reject);
-		FlushOutgoing();
-
-		CollabSession::DestroySocket(Socket);
-		PeerAddress.Invalidate();
-		InBuffer.Reset();
-		OutBuffer.Reset();
-		State = EState::Hosting;
-		SetStatus(LOCTEXT("BadCodeAttempt", "Connexion refusée : mauvais code. En attente d'un invité..."), EStatusKind::Warning);
+		Message->TryGetStringField(TEXT("reason"), Reason);
+		Leave(FText::Format(LOCTEXT("Rejected", "Refused by the host: {0}."), FText::FromString(Reason)), EStatusKind::Error);
 		return;
 	}
 
-	SendWelcome();
-	EnterConnected(Name, Level);
+	if (Phase != EPhase::Joined)
+	{
+		return;
+	}
+
+	int32 From = INDEX_NONE;
+	Message->TryGetNumberField(TEXT("from"), From);
+
+	if (Type == TEXT("roster"))
+	{
+		ApplyRoster(*Message);
+	}
+	else if (Type == TEXT("state"))
+	{
+		if (FParticipant* Participant = Participants.Find(From))
+		{
+			Participant->LastHeard = FPlatformTime::Seconds();
+			ApplyState(*Participant, *Message);
+		}
+	}
+	else if (Type == TEXT("edit"))
+	{
+		if (bSyncEdits && Participants.Contains(From))
+		{
+			ApplyEdit(*Message, From);
+		}
+	}
+	else if (Type == TEXT("fp"))
+	{
+		OnFingerprint(*Message);
+	}
+	else if (Type == TEXT("resync"))
+	{
+		ApplyEdit(*Message, 0);
+	}
+	else if (Type == TEXT("resync_done"))
+	{
+		bResyncPending = false;
+		bDiverged = false;
+		MismatchStreak = 0;
+		int32 Count = 0;
+		Message->TryGetNumberField(TEXT("count"), Count);
+		SetStatus(FText::Format(LOCTEXT("Resynced", "Level resynchronized from the host ({0} changes)."), Num(Count)), EStatusKind::Ok);
+	}
+	else if (Type == TEXT("bye") && From == 0)
+	{
+		Leave(LOCTEXT("HostClosed", "The host closed the session."), EStatusKind::Warning);
+	}
 }
 
-void FCollabSession::HandleWelcome(const FJsonObject& Message)
+void FCollabSession::ApplyRoster(const FJsonObject& Message)
 {
-	FString Name;
-	FString Level;
-	Message.TryGetStringField(TEXT("name"), Name);
-	Message.TryGetStringField(TEXT("level"), Level);
-	EnterConnected(Name, Level);
+	const TArray<TSharedPtr<FJsonValue>>* Peers = nullptr;
+	if (!Message.TryGetArrayField(TEXT("peers"), Peers))
+	{
+		return;
+	}
+
+	TSet<int32> Present;
+	for (const TSharedPtr<FJsonValue>& Value : *Peers)
+	{
+		const TSharedPtr<FJsonObject>* Peer = nullptr;
+		int32 Id = INDEX_NONE;
+		if (!Value.IsValid() || !Value->TryGetObject(Peer) || !(*Peer)->TryGetNumberField(TEXT("id"), Id) || Id < 0 || Id == LocalId)
+		{
+			continue;
+		}
+		FString Name;
+		FString Level;
+		(*Peer)->TryGetStringField(TEXT("name"), Name);
+		(*Peer)->TryGetStringField(TEXT("level"), Level);
+		Present.Add(Id);
+
+		if (FParticipant* Existing = Participants.Find(Id))
+		{
+			Existing->Level = Level;
+		}
+		else
+		{
+			AddParticipant(Id, SanitizeName(Name), Level);
+		}
+	}
+
+	TArray<int32> Gone;
+	for (const TPair<int32, FParticipant>& Entry : Participants)
+	{
+		if (!Present.Contains(Entry.Key))
+		{
+			Gone.Add(Entry.Key);
+		}
+	}
+	for (const int32 Id : Gone)
+	{
+		RemoveParticipant(Id);
+	}
+	++RosterVersion;
 }
 
-void FCollabSession::EnterConnected(const FString& InPeerName, const FString& InPeerLevel)
+void FCollabSession::OnFingerprint(const FJsonObject& Message)
 {
-	PeerName = InPeerName.IsEmpty() ? TEXT("Anonyme") : InPeerName;
-	PeerLevel = InPeerLevel;
-	bLevelMismatch = PeerLevel != GetLocalLevelName();
-	State = EState::Connected;
-	LastSendTime = 0.0;
+	if (!bSyncEdits || bResyncPending)
+	{
+		return;
+	}
 
-	SetStatus(FText::Format(LOCTEXT("ConnectedWith", "Connecté avec {0}."), FText::FromString(PeerName)), EStatusKind::Ok);
+	FString HostHashText;
+	if (!Message.TryGetStringField(TEXT("hash"), HostHashText))
+	{
+		return;
+	}
+	uint64 HostHash = 0;
+	LexFromString(HostHash, *HostHashText);
+
+	uint64 Hash = 0;
+	int32 Count = 0;
+	FCollabLevelSync::ComputeFingerprint(GetEditorWorld(), Hash, Count);
+
+	if (Hash == HostHash)
+	{
+		MismatchStreak = 0;
+		bDiverged = false;
+	}
+	else if (++MismatchStreak >= MismatchesBeforeWarning)
+	{
+		bDiverged = true;
+	}
 }
 
-void FCollabSession::HandleState(const FJsonObject& Message)
+void FCollabSession::RequestResync()
+{
+	if (!CanResync())
+	{
+		return;
+	}
+
+	const TSharedRef<FJsonObject> Actors = MakeShared<FJsonObject>();
+	for (const TPair<FString, uint32>& Entry : FCollabLevelSync::ComputeActorHashes(GetEditorWorld()))
+	{
+		Actors->SetNumberField(Entry.Key, Entry.Value);
+	}
+
+	const TSharedRef<FJsonObject> Request = CollabProtocol::MakeMessage(TEXT("resync_request"));
+	Request->SetObjectField(TEXT("actors"), Actors);
+	SendToHost(Request);
+	bResyncPending = true;
+	SetStatus(LOCTEXT("Resyncing", "Resynchronizing the level from the host..."), EStatusKind::Info);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Presence and edits
+
+FCollabSession::FParticipant& FCollabSession::AddParticipant(int32 Id, const FString& Name, const FString& Level)
+{
+	FParticipant& Participant = Participants.Add(Id);
+	Participant.Id = Id;
+	Participant.Name = Name;
+	Participant.Level = Level;
+	Participant.LastHeard = FPlatformTime::Seconds();
+	++RosterVersion;
+	return Participant;
+}
+
+void FCollabSession::RemoveParticipant(int32 Id)
+{
+	if (FParticipant* Participant = Participants.Find(Id))
+	{
+		DestroyParticipantVisuals(*Participant);
+		Participants.Remove(Id);
+		RefreshHighlights();
+	}
+	if (FollowedId == Id)
+	{
+		FollowedId = INDEX_NONE;
+	}
+	++RosterVersion;
+}
+
+void FCollabSession::ApplyState(FParticipant& Participant, const FJsonObject& Message)
 {
 	const TSharedPtr<FJsonObject>* Camera = nullptr;
 	if (Message.TryGetObjectField(TEXT("cam"), Camera))
 	{
-		FVector Rotation;
-		CollabSession::ReadVector(**Camera, TEXT("loc"), PeerCamLocation);
-		if (CollabSession::ReadVector(**Camera, TEXT("rot"), Rotation))
-		{
-			PeerCamRotation = FRotator(Rotation.X, Rotation.Y, Rotation.Z);
-		}
-		double Fov = PeerCamFov;
-		if ((*Camera)->TryGetNumberField(TEXT("fov"), Fov))
-		{
-			PeerCamFov = FMath::Clamp(static_cast<float>(Fov), 5.f, 170.f);
-		}
-	}
-
-	Message.TryGetBoolField(TEXT("follow"), bPeerIsFollowingMe);
-
-	const TArray<TSharedPtr<FJsonValue>>* Moves = nullptr;
-	if (Message.TryGetArrayField(TEXT("moves"), Moves))
-	{
-		ApplyRemoteMoves(*Moves);
-	}
-
-	const TArray<TSharedPtr<FJsonValue>>* Selection = nullptr;
-	if (Message.TryGetArrayField(TEXT("sel"), Selection))
-	{
-		TArray<FString> Paths;
-		for (const TSharedPtr<FJsonValue>& Value : *Selection)
-		{
-			Paths.Add(Value->AsString());
-		}
-
-		if (Paths != PeerSelectionPaths)
-		{
-			PeerSelectionPaths = MoveTemp(Paths);
-			PeerSelectedActors.Reset();
-			PeerUnresolvedCount = 0;
-			for (const FString& Path : PeerSelectionPaths)
-			{
-				// Actors missing on our side (different level, unsaved actor...) are simply skipped
-				if (AActor* Actor = Cast<AActor>(FSoftObjectPath(Path).ResolveObject()))
-				{
-					PeerSelectedActors.Add(Actor);
-				}
-				else
-				{
-					++PeerUnresolvedCount;
-				}
-			}
-			ApplySelectionHighlight();
-		}
-	}
-
-	DrawPeer();
-	if (GEditor)
-	{
-		GEditor->RedrawLevelEditingViewports(false);
-	}
-}
-
-void FCollabSession::ApplyRemoteMoves(const TArray<TSharedPtr<FJsonValue>>& Moves)
-{
-	for (const TSharedPtr<FJsonValue>& Value : Moves)
-	{
-		const TSharedPtr<FJsonObject>* Move = nullptr;
-		FString Path;
 		FVector Location;
-		FVector Rotation;
-		FVector Scale;
-		if (!Value->TryGetObject(Move)
-			|| !(*Move)->TryGetStringField(TEXT("path"), Path)
-			|| !CollabSession::ReadVector(**Move, TEXT("loc"), Location)
-			|| !CollabSession::ReadVector(**Move, TEXT("rot"), Rotation)
-			|| !CollabSession::ReadVector(**Move, TEXT("scale"), Scale))
+		FRotator Rotation;
+		double Fov = Participant.Fov;
+		if (CollabProtocol::ReadVector(**Camera, TEXT("loc"), Location) && CollabProtocol::ReadRotator(**Camera, TEXT("rot"), Rotation))
 		{
-			continue;
+			Participant.CamLocation = Location;
+			Participant.CamRotation = Rotation;
+			Participant.bHasCamera = true;
 		}
-
-		// Unknown on our side (other level, actor not saved yet...): skip it
-		AActor* Actor = Cast<AActor>(FSoftObjectPath(Path).ResolveObject());
-		if (!Actor)
+		if ((*Camera)->TryGetNumberField(TEXT("fov"), Fov) && FMath::IsFinite(Fov))
 		{
-			continue;
+			Participant.Fov = FMath::Clamp(static_cast<float>(Fov), 5.f, 170.f);
 		}
-
-		const FTransform Transform(FRotator(Rotation.X, Rotation.Y, Rotation.Z), Location, Scale);
-		KnownTransforms.Add(Path, Transform);
-
-		// Modify() marks the level dirty so the change gets saved here too
-		Actor->Modify();
-		Actor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
-		Actor->PostEditMove(true);
 	}
+
+	bool bHasSelection = false;
+	TArray<FString> Selection = ReadStringArray(Message, TEXT("sel"), bHasSelection);
+	if (bHasSelection && Selection != Participant.SelectionPaths)
+	{
+		Participant.SelectionPaths = MoveTemp(Selection);
+		Participant.SelectedActors.Reset();
+		Participant.Unresolved = 0;
+		for (const FString& Path : Participant.SelectionPaths)
+		{
+			// Actors missing here (other level, unloaded World Partition cell...) are just counted
+			AActor* Actor = Cast<AActor>(FSoftObjectPath(Path).ResolveObject());
+			if (FCollabLevelSync::IsSyncedActor(Actor, GetEditorWorld()))
+			{
+				Participant.SelectedActors.Add(Actor);
+			}
+			else
+			{
+				++Participant.Unresolved;
+			}
+		}
+		RefreshHighlights();
+	}
+
+	int32 Following = INDEX_NONE;
+	if (Message.TryGetNumberField(TEXT("follow"), Following))
+	{
+		Participant.FollowingId = Following;
+	}
+	Message.TryGetBoolField(TEXT("div"), Participant.bDiverged);
+	FString Level;
+	if (Message.TryGetStringField(TEXT("level"), Level))
+	{
+		Participant.Level = Level;
+	}
+
+	UpdateParticipantVisuals(Participant);
 }
 
-void FCollabSession::SendHello()
+void FCollabSession::ApplyEdit(const FJsonObject& Message, int32 AuthorId)
 {
-	const TSharedRef<FJsonObject> Hello = MakeShared<FJsonObject>();
-	Hello->SetStringField(TEXT("type"), TEXT("hello"));
-	Hello->SetStringField(TEXT("code"), SessionCode);
-	Hello->SetStringField(TEXT("name"), LocalName);
-	Hello->SetStringField(TEXT("level"), GetLocalLevelName());
-	SendJson(Hello);
-}
-
-void FCollabSession::SendWelcome()
-{
-	const TSharedRef<FJsonObject> Welcome = MakeShared<FJsonObject>();
-	Welcome->SetStringField(TEXT("type"), TEXT("welcome"));
-	Welcome->SetStringField(TEXT("name"), LocalName);
-	Welcome->SetStringField(TEXT("level"), GetLocalLevelName());
-	SendJson(Welcome);
-}
-
-void FCollabSession::SendState()
-{
-	// Peer not reading: don't pile up stale states
-	if (OutBuffer.Num() > CollabSession::MaxPendingOutput)
+	const TArray<TSharedPtr<FJsonValue>>* Ops = nullptr;
+	if (!Message.TryGetArrayField(TEXT("ops"), Ops))
 	{
 		return;
 	}
 
-	const TSharedRef<FJsonObject> StateMessage = MakeShared<FJsonObject>();
-	StateMessage->SetStringField(TEXT("type"), TEXT("state"));
+	const FParticipant* Author = Participants.Find(AuthorId);
+	const FString AuthorName = Author ? Author->Name : TEXT("the host");
+	const FCollabLevelSync::FApplyResult Result = LevelSync.ApplyOps(*Ops, AuthorName);
+
+	if (Result.Unsynced.Num() > 0)
+	{
+		EditWarning = FText::Format(LOCTEXT("Unsynced", "{0} made a change too big to synchronize ({1}). Resync or reload the level after the session."),
+			FText::FromString(AuthorName), FText::FromString(FPaths::GetExtension(Result.Unsynced[0])));
+	}
+	if (Result.Unresolved > 0)
+	{
+		UE_LOG(LogCollab, Log, TEXT("%d change(s) from %s didn't match anything here."), Result.Unresolved, *AuthorName);
+	}
+
+	// Their edit may have moved what someone has selected
+	for (TPair<int32, FParticipant>& Entry : Participants)
+	{
+		UpdateParticipantVisuals(Entry.Value);
+	}
+}
+
+TSharedRef<FJsonObject> FCollabSession::MakeFullState(const FParticipant& Participant) const
+{
+	const TSharedRef<FJsonObject> State = CollabProtocol::MakeMessage(TEXT("state"));
+	State->SetNumberField(TEXT("from"), Participant.Id);
+	if (Participant.bHasCamera)
+	{
+		const TSharedRef<FJsonObject> Camera = MakeShared<FJsonObject>();
+		Camera->SetArrayField(TEXT("loc"), CollabProtocol::ToJson(Participant.CamLocation));
+		Camera->SetArrayField(TEXT("rot"), CollabProtocol::ToJson(Participant.CamRotation));
+		Camera->SetNumberField(TEXT("fov"), Participant.Fov);
+		State->SetObjectField(TEXT("cam"), Camera);
+	}
+	TArray<TSharedPtr<FJsonValue>> Selection;
+	for (const FString& Path : Participant.SelectionPaths)
+	{
+		Selection.Add(MakeShared<FJsonValueString>(Path));
+	}
+	State->SetArrayField(TEXT("sel"), Selection);
+	State->SetNumberField(TEXT("follow"), Participant.FollowingId);
+	State->SetStringField(TEXT("level"), Participant.Level);
+	return State;
+}
+
+void FCollabSession::ResetLocalSendState()
+{
+	bCameraSent = false;
+	bSelectionSent = false;
+	LastSentSelection.Reset();
+	LastSentFollow = -2;
+	bLastSentDiverged = false;
+	LastSentLevel.Reset();
+	LastSendTime = 0.0;
+	LastHeartbeatTime = 0.0;
+	LastFingerprintTime = 0.0;
+}
+
+void FCollabSession::SendLocalState(double Now)
+{
+	if (Now - LastSendTime < SendInterval)
+	{
+		return;
+	}
+	LastSendTime = Now;
+
+	const bool bHasRecipients = Phase == EPhase::Joined || Guests.ContainsByPredicate([](const FGuestLink& Link) { return Link.Id != INDEX_NONE; });
+
+	UWorld* World = GetEditorWorld();
+	TArray<AActor*> SelectedActors;
+	if (GEditor)
+	{
+		GEditor->GetSelectedActors()->GetSelectedObjects<AActor>(SelectedActors);
+	}
+	// PIE actors, other people's cameras and other non-level actors never leave this editor
+	SelectedActors.RemoveAll([World](const AActor* Actor) { return !FCollabLevelSync::IsSyncedActor(Actor, World); });
+
+	// Level edits: always drained, sent only when someone listens
+	LevelSync.PollSelectedActors(SelectedActors);
+	const TArray<TSharedPtr<FJsonValue>> Ops = LevelSync.TakeOps();
+	if (bHasRecipients && bSyncEdits && Ops.Num() > 0)
+	{
+		SendOps(TEXT("edit"), Ops, nullptr);
+	}
+
+	if (!bHasRecipients)
+	{
+		return;
+	}
+
+	// Presence: only what changed, plus a heartbeat every second
+	const TSharedRef<FJsonObject> State = CollabProtocol::MakeMessage(TEXT("state"));
+	State->SetNumberField(TEXT("from"), LocalId);
+	bool bChanged = false;
 
 	if (const FLevelEditorViewportClient* Client = GetActiveViewportClient())
 	{
+		const FVector Location = Client->GetViewLocation();
 		const FRotator Rotation = Client->GetViewRotation();
-		const TSharedRef<FJsonObject> Camera = MakeShared<FJsonObject>();
-		Camera->SetArrayField(TEXT("loc"), CollabSession::ToJsonArray(Client->GetViewLocation()));
-		Camera->SetArrayField(TEXT("rot"), CollabSession::ToJsonArray(FVector(Rotation.Pitch, Rotation.Yaw, Rotation.Roll)));
-		Camera->SetNumberField(TEXT("fov"), Client->ViewFOV);
-		StateMessage->SetObjectField(TEXT("cam"), Camera);
-	}
-
-	TArray<TSharedPtr<FJsonValue>> Selection;
-	TArray<TSharedPtr<FJsonValue>> Moves;
-	if (GEditor)
-	{
-		TArray<AActor*> SelectedActors;
-		GEditor->GetSelectedActors()->GetSelectedObjects<AActor>(SelectedActors);
-		for (const AActor* Actor : SelectedActors)
+		const float Fov = Client->ViewFOV;
+		if (!bCameraSent || !Location.Equals(LastSentCamLocation, 0.5) || !Rotation.Equals(LastSentCamRotation, 0.1f) || !FMath::IsNearlyEqual(Fov, LastSentFov, 0.1f))
 		{
-			// The peer's camera only exists on our side
-			if (Actor == PeerCameraActor.Get())
-			{
-				continue;
-			}
-
-			const FString Path = Actor->GetPathName();
-			Selection.Add(MakeShared<FJsonValueString>(Path));
-
-			// Only selected actors can be moved by the user, so only those are checked
-			const FTransform Current = Actor->GetActorTransform();
-			FTransform* Known = KnownTransforms.Find(Path);
-			if (!Known)
-			{
-				KnownTransforms.Add(Path, Current);
-			}
-			else if (!Known->Equals(Current, CollabSession::MoveTolerance))
-			{
-				*Known = Current;
-				const TSharedRef<FJsonObject> Move = MakeShared<FJsonObject>();
-				Move->SetStringField(TEXT("path"), Path);
-				Move->SetArrayField(TEXT("loc"), CollabSession::ToJsonArray(Current.GetLocation()));
-				const FRotator Rotation = Current.Rotator();
-				Move->SetArrayField(TEXT("rot"), CollabSession::ToJsonArray(FVector(Rotation.Pitch, Rotation.Yaw, Rotation.Roll)));
-				Move->SetArrayField(TEXT("scale"), CollabSession::ToJsonArray(Current.GetScale3D()));
-				Moves.Add(MakeShared<FJsonValueObject>(Move));
-			}
+			const TSharedRef<FJsonObject> Camera = MakeShared<FJsonObject>();
+			Camera->SetArrayField(TEXT("loc"), CollabProtocol::ToJson(Location));
+			Camera->SetArrayField(TEXT("rot"), CollabProtocol::ToJson(Rotation));
+			Camera->SetNumberField(TEXT("fov"), Fov);
+			State->SetObjectField(TEXT("cam"), Camera);
+			LastSentCamLocation = Location;
+			LastSentCamRotation = Rotation;
+			LastSentFov = Fov;
+			bCameraSent = bChanged = true;
 		}
 	}
-	StateMessage->SetArrayField(TEXT("sel"), Selection);
-	StateMessage->SetBoolField(TEXT("follow"), IsFollowingPeer());
-	if (Moves.Num() > 0)
+
+	TArray<FString> Selection;
+	for (const AActor* Actor : SelectedActors)
 	{
-		StateMessage->SetArrayField(TEXT("moves"), Moves);
+		Selection.Add(Actor->GetPathName());
+	}
+	if (!bSelectionSent || Selection != LastSentSelection)
+	{
+		TArray<TSharedPtr<FJsonValue>> Values;
+		for (const FString& Path : Selection)
+		{
+			Values.Add(MakeShared<FJsonValueString>(Path));
+		}
+		State->SetArrayField(TEXT("sel"), Values);
+		LastSentSelection = MoveTemp(Selection);
+		bSelectionSent = bChanged = true;
 	}
 
-	SendJson(StateMessage);
+	if (FollowedId != LastSentFollow)
+	{
+		State->SetNumberField(TEXT("follow"), FollowedId);
+		LastSentFollow = FollowedId;
+		bChanged = true;
+	}
+	if (bDiverged != bLastSentDiverged)
+	{
+		State->SetBoolField(TEXT("div"), bDiverged);
+		bLastSentDiverged = bDiverged;
+		bChanged = true;
+	}
+	const FString Level = GetLocalLevelName();
+	if (Level != LastSentLevel)
+	{
+		State->SetStringField(TEXT("level"), Level);
+		LastSentLevel = Level;
+		bChanged = true;
+	}
+
+	if (bChanged || Now - LastHeartbeatTime >= HeartbeatInterval)
+	{
+		LastHeartbeatTime = Now;
+		Phase == EPhase::Hosting ? SendToGuests(State) : SendToHost(State);
+	}
 }
 
-void FCollabSession::GoToPeerCamera() const
+TArray<FCollabParticipantInfo> FCollabSession::GetParticipants() const
 {
-	if (State != EState::Connected)
+	TArray<FCollabParticipantInfo> Infos;
+	const FString LocalLevel = GetLocalLevelName();
+	for (const TPair<int32, FParticipant>& Entry : Participants)
 	{
-		return;
+		const FParticipant& Participant = Entry.Value;
+		FCollabParticipantInfo& Info = Infos.AddDefaulted_GetRef();
+		Info.Id = Participant.Id;
+		Info.Name = Participant.Name;
+		Info.Color = GetParticipantColor(Participant.Id);
+		Info.SelectionCount = Participant.SelectedActors.Num();
+		Info.UnresolvedCount = Participant.Unresolved;
+		Info.bIsHost = Participant.Id == 0;
+		Info.bFollowsMe = Participant.FollowingId == LocalId;
+		Info.bOnOtherLevel = !Participant.Level.IsEmpty() && Participant.Level != LocalLevel;
+		Info.bDiverged = Participant.bDiverged;
+		Info.bHasCamera = Participant.bHasCamera;
 	}
-	if (FLevelEditorViewportClient* Client = GetActiveViewportClient())
+	Infos.Sort([](const FCollabParticipantInfo& A, const FCollabParticipantInfo& B) { return A.Id < B.Id; });
+	return Infos;
+}
+
+void FCollabSession::Follow(int32 ParticipantId)
+{
+	if (const FParticipant* Participant = Participants.Find(ParticipantId); Participant && Participant->bHasCamera)
 	{
-		Client->SetViewLocation(PeerCamLocation);
-		Client->SetViewRotation(PeerCamRotation);
+		FollowedId = ParticipantId;
+		for (TPair<int32, FParticipant>& Entry : Participants)
+		{
+			UpdateParticipantVisuals(Entry.Value);
+		}
+	}
+}
+
+void FCollabSession::StopFollowing()
+{
+	FollowedId = INDEX_NONE;
+	for (TPair<int32, FParticipant>& Entry : Participants)
+	{
+		UpdateParticipantVisuals(Entry.Value);
+	}
+}
+
+void FCollabSession::GoTo(int32 ParticipantId) const
+{
+	const FParticipant* Participant = Participants.Find(ParticipantId);
+	FLevelEditorViewportClient* Client = GetActiveViewportClient();
+	if (Participant && Participant->bHasCamera && Client)
+	{
+		Client->SetViewLocation(Participant->CamLocation);
+		Client->SetViewRotation(Participant->CamRotation);
 		Client->Invalidate();
 	}
 }
 
-void FCollabSession::DrawPeer()
+void FCollabSession::FollowTick(float DeltaTime)
+{
+	const FParticipant* Participant = Participants.Find(FollowedId);
+	FLevelEditorViewportClient* Client = GetActiveViewportClient();
+	if (!Participant || !Participant->bHasCamera || !Client)
+	{
+		return;
+	}
+
+	// Their view arrives at 10 Hz at most: ease toward it so the ride is smooth
+	const float Alpha = FMath::Clamp(DeltaTime * GetDefault<UCollabSettings>()->FollowSmoothing, 0.f, 1.f);
+	Client->SetViewLocation(FMath::Lerp(Client->GetViewLocation(), Participant->CamLocation, Alpha));
+	Client->SetViewRotation(FQuat::Slerp(Client->GetViewRotation().Quaternion(), Participant->CamRotation.Quaternion(), Alpha).Rotator());
+	Client->Invalidate();
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Visuals
+
+void FCollabSession::UpdateParticipantVisuals(FParticipant& Participant)
 {
 	UWorld* World = GetEditorWorld();
-	if (DrawnWorld.Get() != World)
-	{
-		ClearDrawing();
-	}
 	if (!World)
 	{
 		return;
 	}
+	if (DrawnWorld.Get() != World)
+	{
+		for (TPair<int32, FParticipant>& Entry : Participants)
+		{
+			DestroyParticipantVisuals(Entry.Value);
+		}
+		DrawnWorld = World;
+	}
 
 	ULineBatchComponent* Batcher = World->GetLineBatcher(UWorld::ELineBatcherType::ForegroundPersistent);
-	if (!Batcher)
+	const uint32 BatchId = DrawBatchBase + static_cast<uint32>(Participant.Id);
+	if (Batcher)
+	{
+		// Persistent lines tagged with this participant's batch id: cleared and redrawn on each update, no trails
+		Batcher->ClearBatch(BatchId);
+	}
+
+	if (!Participant.bHasCamera)
+	{
+		return;
+	}
+	UpdateCameraActor(Participant, World);
+
+	const bool bCameraDeleted = Participant.bCameraSpawned && !Participant.Camera.IsValid();
+	if (!Batcher || bCameraDeleted || FollowedId == Participant.Id)
 	{
 		return;
 	}
 
-	// Persistent lines tagged with our batch id: cleared and redrawn on every update, so no trails
-	Batcher->ClearBatch(CollabSession::DrawBatchId);
-	DrawnWorld = World;
-
-	UpdatePeerCameraActor(World);
-	if (IsFollowingPeer() || IsPeerCameraDeleted())
-	{
-		return;
-	}
-
-	constexpr float LifeTime = -1.f;
-	constexpr float Thickness = 2.f;
-	const uint8 Depth = SDPG_Foreground;
-	const uint32 BatchId = CollabSession::DrawBatchId;
-	const FLinearColor PeerColor = GetPeerColor();
-
-	const FQuat Rotation = PeerCamRotation.Quaternion();
+	// View frustum (16:9)
+	const FLinearColor Color = GetParticipantColor(Participant.Id);
+	const FQuat Rotation = Participant.CamRotation.Quaternion();
 	const FVector Forward = Rotation.GetForwardVector();
 	const FVector Right = Rotation.GetRightVector();
 	const FVector Up = Rotation.GetUpVector();
-
-	// View frustum (16:9)
-	constexpr float FrustumLength = 150.f;
-	const float HalfWidth = FrustumLength * FMath::Tan(FMath::DegreesToRadians(PeerCamFov * 0.5f));
+	constexpr float Length = 150.f;
+	const float HalfWidth = Length * FMath::Tan(FMath::DegreesToRadians(Participant.Fov * 0.5f));
 	const float HalfHeight = HalfWidth * 9.f / 16.f;
-	const FVector Center = PeerCamLocation + Forward * FrustumLength;
+	const FVector Center = Participant.CamLocation + Forward * Length;
 	const FVector Corners[4] =
 	{
 		Center + Right * HalfWidth + Up * HalfHeight,
@@ -1020,41 +1400,33 @@ void FCollabSession::DrawPeer()
 	TArray<FBatchedLine> Lines;
 	for (int32 Index = 0; Index < 4; ++Index)
 	{
-		Lines.Emplace(PeerCamLocation, Corners[Index], PeerColor, LifeTime, Thickness, Depth, BatchId);
-		Lines.Emplace(Corners[Index], Corners[(Index + 1) % 4], PeerColor, LifeTime, Thickness, Depth, BatchId);
+		Lines.Emplace(Participant.CamLocation, Corners[Index], Color, -1.f, 2.f, SDPG_Foreground, BatchId);
+		Lines.Emplace(Corners[Index], Corners[(Index + 1) % 4], Color, -1.f, 2.f, SDPG_Foreground, BatchId);
 	}
-	// Small triangle on top of the frame to show which way is up
-	const FVector TopMiddle = Center + Up * HalfHeight;
-	const FVector TopTip = TopMiddle + Up * HalfHeight * 0.5f;
-	Lines.Emplace(TopMiddle - Right * HalfWidth * 0.3f, TopTip, PeerColor, LifeTime, Thickness, Depth, BatchId);
-	Lines.Emplace(TopMiddle + Right * HalfWidth * 0.3f, TopTip, PeerColor, LifeTime, Thickness, Depth, BatchId);
 	Batcher->DrawLines(Lines);
 }
 
-void FCollabSession::UpdatePeerCameraActor(UWorld* World)
+void FCollabSession::UpdateCameraActor(FParticipant& Participant, UWorld* World)
 {
-	ACameraActor* Camera = PeerCameraActor.Get();
-	if (!Camera && bPeerCameraSpawned)
+	ACameraActor* Camera = Participant.Camera.Get();
+	if (!Camera && Participant.bCameraSpawned)
 	{
-		// Deleted by the user (Suppr): it stays gone (Ctrl+Z brings it back)
+		// Deleted by the user (Suppr): stays gone until Ctrl+Z or the next session
 		return;
 	}
-	if (!Camera || Camera->GetWorld() != World)
-	{
-		DestroyPeerCameraActor();
 
-		UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, CollabSession::CameraMeshPath);
-		UMaterialInterface* BaseMaterial = LoadObject<UMaterialInterface>(nullptr, CollabSession::CameraMaterialPath);
+	if (!Camera)
+	{
+		UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, CameraMeshPath);
+		UMaterialInterface* BaseMaterial = LoadObject<UMaterialInterface>(nullptr, CameraMaterialPath);
 		if (!Mesh || !BaseMaterial)
 		{
-			UE_LOG(LogCollab, Warning, TEXT("Mesh ou matériau de caméra introuvable, seul le cône de vision sera affiché."));
 			return;
 		}
 
-		// A real camera actor: selecting it shows Unreal's live preview inset of the peer's view.
-		// Transient: never saved, never marks the level dirty.
+		// A real camera actor: selecting it shows Unreal's live preview inset.
+		// Transient: never saved, never dirties the level. Transactional: the editor only deletes transactional actors.
 		FActorSpawnParameters SpawnParameters;
-		// Transactional: the editor refuses to delete non-transactional actors (and Ctrl+Z needs it to restore it)
 		SpawnParameters.ObjectFlags = RF_Transient | RF_Transactional;
 		SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 		Camera = World->SpawnActor<ACameraActor>(SpawnParameters);
@@ -1063,13 +1435,13 @@ void FCollabSession::UpdatePeerCameraActor(UWorld* World)
 			return;
 		}
 
-		Camera->SetActorLabel(FString::Printf(TEXT("Caméra de %s"), *PeerName), false);
-		// Selectable, but the gizmo can't move it
+		Camera->SetActorLabel(FString::Printf(TEXT("Camera of %s"), *Participant.Name), false);
 		Camera->SetLockLocation(true);
 		Camera->SetActorEnableCollision(false);
+		// In case PIE ever duplicates it
+		Camera->SetActorHiddenInGame(true);
 
-		// Hide the default camera gizmo mesh, our colored cine camera replaces it.
-		// (Don't SetCameraMesh(nullptr): the engine's proxy crashes when rendering a null mesh.)
+		// Hide the default gizmo mesh; don't SetCameraMesh(nullptr): the engine crashes rendering a null mesh
 		UCameraComponent* CameraComponent = Camera->GetCameraComponent();
 		TArray<UCameraProxyMeshComponent*> DefaultMeshes;
 		Camera->GetComponents(DefaultMeshes);
@@ -1078,34 +1450,50 @@ void FCollabSession::UpdatePeerCameraActor(UWorld* World)
 			DefaultMesh->SetVisibility(false);
 		}
 
-		UStaticMeshComponent* Body = NewObject<UStaticMeshComponent>(Camera, TEXT("PeerCameraBody"), RF_Transient);
+		UStaticMeshComponent* Body = NewObject<UStaticMeshComponent>(Camera, TEXT("ParticipantCameraBody"), RF_Transient);
 		Body->SetupAttachment(CameraComponent);
-		Body->SetRelativeTransform(CollabSession::CameraMeshOffset);
+		Body->SetRelativeTransform(CameraMeshOffset);
 		Body->SetStaticMesh(Mesh);
 		Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Body->SetCastShadow(false);
 
 		UMaterialInstanceDynamic* Material = UMaterialInstanceDynamic::Create(BaseMaterial, Body);
-		Material->SetVectorParameterValue(TEXT("Color"), GetPeerColor());
+		Material->SetVectorParameterValue(TEXT("Color"), GetParticipantColor(Participant.Id));
 		for (int32 Index = 0; Index < Body->GetNumMaterials(); ++Index)
 		{
 			Body->SetMaterial(Index, Material);
 		}
 		Body->RegisterComponent();
 
-		PeerCameraActor = Camera;
-		PeerCameraMaterial.Reset(Material);
-		bPeerCameraSpawned = true;
+		// The name is part of the scene (not a 2D overlay): visible in every viewport, hidden in game with its actor
+		UTextRenderComponent* Label = NewObject<UTextRenderComponent>(Camera, TEXT("ParticipantName"), RF_Transient);
+		Label->SetupAttachment(CameraComponent);
+		Label->SetUsingAbsoluteLocation(true);
+		Label->SetUsingAbsoluteRotation(true);
+		Label->SetUsingAbsoluteScale(true);
+		Label->SetText(FText::FromString(Participant.Name));
+		Label->SetTextRenderColor(GetParticipantColor(Participant.Id).ToFColor(true));
+		Label->SetHorizontalAlignment(EHTA_Center);
+		Label->SetVerticalAlignment(EVRTA_TextBottom);
+		Label->SetWorldSize(24.f);
+		Label->SetCastShadow(false);
+		Label->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Label->RegisterComponent();
+
+		Participant.Camera = Camera;
+		Participant.Label = Label;
+		Participant.Material.Reset(Material);
+		Participant.bCameraSpawned = true;
 	}
 
-	// Always driven by the network: even an edit through the Details panel is overwritten on the next update
-	Camera->SetActorTransform(FTransform(PeerCamRotation, PeerCamLocation));
-	Camera->GetCameraComponent()->SetFieldOfView(PeerCamFov);
+	// Always driven by the network: an edit through the Details panel is overwritten on the next update
+	Camera->SetActorTransform(FTransform(Participant.CamRotation, Participant.CamLocation));
+	Camera->GetCameraComponent()->SetFieldOfView(Participant.Fov);
 }
 
-void FCollabSession::DestroyPeerCameraActor()
+void FCollabSession::DestroyParticipantVisuals(FParticipant& Participant)
 {
-	if (ACameraActor* Camera = PeerCameraActor.Get())
+	if (ACameraActor* Camera = Participant.Camera.Get())
 	{
 		if (GEditor && Camera->IsSelected())
 		{
@@ -1116,143 +1504,144 @@ void FCollabSession::DestroyPeerCameraActor()
 			World->DestroyActor(Camera);
 		}
 	}
-	PeerCameraActor.Reset();
-	PeerCameraMaterial.Reset();
-	bPeerCameraSpawned = false;
-}
-
-bool FCollabSession::IsFollowingPeer() const
-{
-	return State == EState::Connected && bFollowingPeer;
-}
-
-void FCollabSession::SetFollowPeer(bool bFollow)
-{
-	bFollowingPeer = bFollow && State == EState::Connected;
-	DrawPeer();
-}
-
-void FCollabSession::FollowPeer(float DeltaTime)
-{
-	FLevelEditorViewportClient* Client = GetActiveViewportClient();
-	if (!Client)
-	{
-		return;
-	}
-
-	// The peer's view arrives at 10 Hz: ease toward it so the ride is smooth
-	const float Alpha = FMath::Clamp(DeltaTime * CollabSession::FollowSmoothing, 0.f, 1.f);
-	Client->SetViewLocation(FMath::Lerp(Client->GetViewLocation(), PeerCamLocation, Alpha));
-	Client->SetViewRotation(FQuat::Slerp(Client->GetViewRotation().Quaternion(), PeerCamRotation.Quaternion(), Alpha).Rotator());
-	Client->Invalidate();
-}
-
-void FCollabSession::DrawPeerLabel(UCanvas* Canvas, APlayerController* PlayerController)
-{
-	if (!Canvas || State != EState::Connected || IsFollowingPeer() || IsPeerCameraDeleted() || !GEngine)
-	{
-		return;
-	}
-
-	const FVector Screen = Canvas->Project(PeerCamLocation + FVector(0.f, 0.f, CollabSession::LabelHeight));
-	if (Screen.Z <= 0.f)
-	{
-		return;	// behind us
-	}
-
-	FCanvasTextItem Label(FVector2D(Screen.X, Screen.Y), FText::FromString(PeerName), GEngine->GetMediumFont(), GetPeerColor());
-	Label.bCentreX = true;
-	Label.bCentreY = true;
-	Label.EnableShadow(FLinearColor::Black);
-	Canvas->DrawItem(Label);
-}
-
-void FCollabSession::ApplySelectionHighlight()
-{
-	ClearSelectionHighlight();
-
-	// Editor-only overlay tint (same mechanism as the revision control overlay); not a property, never saved
-	FLinearColor Overlay = GetPeerColor();
-	Overlay.A = CollabSession::SelectionOverlayOpacity;
-	const FColor OverlayColor = Overlay.ToFColor(true);
-
-	for (const TWeakObjectPtr<AActor>& WeakActor : PeerSelectedActors)
-	{
-		if (AActor* Actor = WeakActor.Get())
-		{
-			Actor->ForEachComponent<UPrimitiveComponent>(true, [this, &OverlayColor](UPrimitiveComponent* Component)
-			{
-				Component->SetOverlayColor(OverlayColor);
-				Component->MarkRenderStateDirty();
-				HighlightedComponents.Add(Component);
-			});
-		}
-	}
-}
-
-void FCollabSession::ClearSelectionHighlight()
-{
-	for (const TWeakObjectPtr<UPrimitiveComponent>& WeakComponent : HighlightedComponents)
-	{
-		if (UPrimitiveComponent* Component = WeakComponent.Get())
-		{
-			Component->RemoveOverlayColor();
-			Component->MarkRenderStateDirty();
-		}
-	}
-	HighlightedComponents.Reset();
-}
-
-void FCollabSession::OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources)
-{
-	// The level is being closed: drop everything we registered in it before it goes away
-	if (World && World == DrawnWorld.Get())
-	{
-		// The world takes its actors with it: just forget ours
-		PeerCameraActor.Reset();
-		bPeerCameraSpawned = false;
-		ClearDrawing();
-		PeerSelectedActors.Reset();
-		PeerSelectionPaths.Reset();
-		KnownTransforms.Reset();
-	}
-}
-
-void FCollabSession::ClearDrawing()
-{
-	ClearSelectionHighlight();
-	DestroyPeerCameraActor();
+	Participant.Camera.Reset();
+	Participant.Label.Reset();
+	Participant.Material.Reset();
+	Participant.bCameraSpawned = false;
 
 	if (UWorld* World = DrawnWorld.Get())
 	{
 		if (ULineBatchComponent* Batcher = World->GetLineBatcher(UWorld::ELineBatcherType::ForegroundPersistent))
 		{
-			Batcher->ClearBatch(CollabSession::DrawBatchId);
-		}
-		if (GEditor)
-		{
-			GEditor->RedrawLevelEditingViewports(false);
+			Batcher->ClearBatch(DrawBatchBase + static_cast<uint32>(Participant.Id));
 		}
 	}
-	DrawnWorld.Reset();
 }
 
-void FCollabSession::ResetPeer()
+void FCollabSession::RefreshHighlights()
 {
-	PeerName.Reset();
-	PeerLevel.Reset();
-	bLevelMismatch = false;
-	bPeerIsFollowingMe = false;
-	bFollowingPeer = false;
-	KnownTransforms.Reset();
-	PeerSelectionPaths.Reset();
-	PeerSelectedActors.Reset();
-	PeerUnresolvedCount = 0;
+	// Editor-only overlay tint (same mechanism as the revision control overlay); not a property, never saved.
+	// Several people on the same actor: the lowest id wins, the same for everyone.
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, FColor> Wanted;
+	TArray<int32> Ids;
+	Participants.GetKeys(Ids);
+	Ids.Sort();
+	for (const int32 Id : Ids)
+	{
+		FLinearColor Color = GetParticipantColor(Id);
+		Color.A = SelectionOverlayOpacity;
+		const FColor Overlay = Color.ToFColor(true);
+		for (const TWeakObjectPtr<AActor>& WeakActor : Participants[Id].SelectedActors)
+		{
+			if (AActor* Actor = WeakActor.Get())
+			{
+				Actor->ForEachComponent<UPrimitiveComponent>(true, [&Wanted, &Overlay](UPrimitiveComponent* Component)
+				{
+					if (!Wanted.Contains(Component))
+					{
+						Wanted.Add(Component, Overlay);
+					}
+				});
+			}
+		}
+	}
+
+	// Only touch what changed: a big selection must not re-tint everything on every update
+	for (auto It = AppliedHighlights.CreateIterator(); It; ++It)
+	{
+		if (!Wanted.Contains(It->Key))
+		{
+			if (UPrimitiveComponent* Component = It->Key.Get())
+			{
+				Component->RemoveOverlayColor();
+				Component->MarkRenderStateDirty();
+			}
+			It.RemoveCurrent();
+		}
+	}
+	for (const TPair<TWeakObjectPtr<UPrimitiveComponent>, FColor>& Entry : Wanted)
+	{
+		const FColor* Applied = AppliedHighlights.Find(Entry.Key);
+		if (!Applied || *Applied != Entry.Value)
+		{
+			if (UPrimitiveComponent* Component = Entry.Key.Get())
+			{
+				Component->SetOverlayColor(Entry.Value);
+				Component->MarkRenderStateDirty();
+			}
+			AppliedHighlights.Add(Entry.Key, Entry.Value);
+		}
+	}
 }
+
+void FCollabSession::ClearHighlights()
+{
+	for (const TPair<TWeakObjectPtr<UPrimitiveComponent>, FColor>& Entry : AppliedHighlights)
+	{
+		if (UPrimitiveComponent* Component = Entry.Key.Get())
+		{
+			Component->RemoveOverlayColor();
+			Component->MarkRenderStateDirty();
+		}
+	}
+	AppliedHighlights.Reset();
+}
+
+void FCollabSession::UpdateLabels()
+{
+	const FLevelEditorViewportClient* Client = GetActiveViewportClient();
+	const bool bShowNames = GetDefault<UCollabSettings>()->bShowNames;
+
+	for (const TPair<int32, FParticipant>& Entry : Participants)
+	{
+		const FParticipant& Participant = Entry.Value;
+		UTextRenderComponent* Label = Participant.Label.Get();
+		if (!Label)
+		{
+			continue;
+		}
+
+		Label->SetVisibility(bShowNames && FollowedId != Participant.Id);
+		if (!Client)
+		{
+			continue;
+		}
+
+		// Roughly constant size on screen: grows with the distance to our view
+		const FVector ViewLocation = Client->GetViewLocation();
+		const double Distance = FVector::Dist(ViewLocation, Participant.CamLocation);
+		const float Scale = FMath::Clamp(static_cast<float>(Distance / 800.0), 0.25f, 40.f);
+		const FVector Location = Participant.CamLocation + FVector(0.f, 0.f, LabelHeight * Scale);
+		Label->SetWorldLocationAndRotation(Location, (ViewLocation - Location).Rotation());
+		Label->SetWorldScale3D(FVector(Scale));
+	}
+}
+
+void FCollabSession::OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources)
+{
+	// The level is closing and takes its actors with it: forget ours, they're recreated in the next level
+	if (World && World == DrawnWorld.Get())
+	{
+		for (TPair<int32, FParticipant>& Entry : Participants)
+		{
+			Entry.Value.Camera.Reset();
+			Entry.Value.Label.Reset();
+			Entry.Value.Material.Reset();
+			Entry.Value.bCameraSpawned = false;
+			Entry.Value.SelectedActors.Reset();
+			Entry.Value.SelectionPaths.Reset();
+		}
+		AppliedHighlights.Reset();
+		DrawnWorld.Reset();
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Helpers
 
 UWorld* FCollabSession::GetEditorWorld()
 {
-	return GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+	return FCollabLevelSync::GetEditorWorld();
 }
 
 FString FCollabSession::GetLocalLevelName()
@@ -1278,6 +1667,43 @@ FLevelEditorViewportClient* FCollabSession::GetActiveViewportClient()
 		}
 	}
 	return nullptr;
+}
+
+FString FCollabSession::GetLocalIp()
+{
+	ISocketSubsystem* SocketSubsystem = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	TArray<TSharedPtr<FInternetAddr>> Addresses;
+	FString Fallback;
+	if (SocketSubsystem->GetLocalAdapterAddresses(Addresses))
+	{
+		for (const TSharedPtr<FInternetAddr>& Address : Addresses)
+		{
+			if (!Address.IsValid() || Address->GetProtocolType() != FNetworkProtocolTypes::IPv4)
+			{
+				continue;
+			}
+			const FString Ip = Address->ToString(false);
+			if (Ip.StartsWith(TEXT("127.")) || Ip.StartsWith(TEXT("169.254.")))
+			{
+				continue;
+			}
+			// Prefer the usual LAN ranges over Docker bridges and the like
+			if (Ip.StartsWith(TEXT("192.168.")) || Ip.StartsWith(TEXT("10.")))
+			{
+				return Ip;
+			}
+			if (Fallback.IsEmpty())
+			{
+				Fallback = Ip;
+			}
+		}
+	}
+	if (!Fallback.IsEmpty())
+	{
+		return Fallback;
+	}
+	bool bCanBindAll = false;
+	return SocketSubsystem->GetLocalHostAddr(*GLog, bCanBindAll)->ToString(false);
 }
 
 #undef LOCTEXT_NAMESPACE

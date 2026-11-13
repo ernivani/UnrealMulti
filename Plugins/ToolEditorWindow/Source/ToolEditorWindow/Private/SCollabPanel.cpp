@@ -3,6 +3,7 @@
 #include "SCollabPanel.h"
 
 #include "CollabSession.h"
+#include "CollabSettings.h"
 #include "HAL/PlatformApplicationMisc.h"
 #include "Styling/AppStyle.h"
 #include "Styling/StyleColors.h"
@@ -12,6 +13,7 @@
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Layout/SBox.h"
+#include "Widgets/Layout/SScrollBox.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 
@@ -19,7 +21,7 @@
 
 namespace CollabPanel
 {
-	// Single spacing scale for the whole panel
+	// One spacing scale for the whole panel
 	constexpr float Gap = 4.f;
 	constexpr float Edge = 8.f;
 	constexpr float SectionGap = 12.f;
@@ -30,22 +32,45 @@ namespace CollabPanel
 			.Text(Text)
 			.TextStyle(FAppStyle::Get(), "NormalText.Important");
 	}
+
+	UCollabSettings* Settings()
+	{
+		return GetMutableDefault<UCollabSettings>();
+	}
+
+	void SaveSettings()
+	{
+		Settings()->SaveConfig();
+	}
+
+	TSharedRef<SWidget> MakeCheckBox(const FText& Label, const FText& Tooltip, TFunction<bool()> Get, TFunction<void(bool)> Set, TAttribute<bool> Enabled)
+	{
+		return SNew(SCheckBox)
+			.IsChecked_Lambda([Get]() { return Get() ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+			.OnCheckStateChanged_Lambda([Set](ECheckBoxState State) { Set(State == ECheckBoxState::Checked); SaveSettings(); })
+			.IsEnabled(Enabled)
+			.ToolTipText(Tooltip)
+			[
+				SNew(STextBlock).Text(Label)
+			];
+	}
 }
 
 void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabSession>& InSession)
 {
-	Session = InSession;
-
 	using namespace CollabPanel;
+	Session = InSession;
+	const TAttribute<bool> IdleOnly = TAttribute<bool>::CreateSP(this, &SCollabPanel::IsIdle);
 
 	ChildSlot
 	[
-		SNew(SBox)
+		SNew(SScrollBox)
+		+ SScrollBox::Slot()
 		.Padding(Edge)
 		[
 			SNew(SVerticalBox)
 
-			// Local name
+			// Name
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			[
@@ -55,36 +80,38 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 				.VAlign(VAlign_Center)
 				.Padding(0.f, 0.f, Edge, 0.f)
 				[
-					SNew(STextBlock).Text(LOCTEXT("NameLabel", "Ton nom"))
+					SNew(STextBlock).Text(LOCTEXT("NameLabel", "Your name"))
 				]
 				+ SHorizontalBox::Slot()
 				.FillWidth(1.f)
 				[
-					SAssignNew(NameBox, SEditableTextBox)
-					.Text(FText::FromString(Session->LocalName))
-					.IsEnabled(this, &SCollabPanel::IsIdle)
+					SNew(SEditableTextBox)
+					.Text_Lambda([]() { return FText::FromString(Settings()->DisplayName); })
+					.HintText_Lambda([]() { return FText::FromString(FPlatformProcess::UserName()); })
+					.OnTextCommitted_Lambda([](const FText& Text, ETextCommit::Type) { Settings()->DisplayName = Text.ToString().Left(32); SaveSettings(); })
+					.IsEnabled(IdleOnly)
 				]
 			]
 
 			// Host
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, SectionGap, 0.f, Gap) [ MakeHeader(LOCTEXT("HostHeader", "Host")) ]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
-			.Padding(0.f, SectionGap, 0.f, Gap)
+			.Padding(0.f, 0.f, 0.f, Gap)
 			[
-				MakeHeader(LOCTEXT("HostHeader", "Héberger"))
+				MakeCheckBox(
+					LOCTEXT("SyncEdits", "Synchronize level edits"),
+					LOCTEXT("SyncEditsTooltip", "Everyone's moves, edits, spawns, deletes and undos are applied for everyone, and only the host can save the level.\nOff: presence only (cameras and selections), nobody's level is touched."),
+					[]() { return Settings()->bSyncLevelEdits; }, [](bool b) { Settings()->bSyncLevelEdits = b; }, IdleOnly)
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			.Padding(0.f, 0.f, 0.f, Gap)
 			[
-				SNew(SCheckBox)
-				.IsChecked_Lambda([this]() { return Session->bUseMessageBus ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-				.OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) { Session->bUseMessageBus = NewState == ECheckBoxState::Checked; })
-				.IsEnabled(this, &SCollabPanel::IsIdle)
-				.ToolTipText(LOCTEXT("BusTooltip", "Passe par le Message Bus interne d'Unreal (UdpMessaging) au lieu d'un port TCP. Les éditeurs du réseau local se trouvent tout seuls : le lien ne contient plus d'IP."))
-				[
-					SNew(STextBlock).Text(LOCTEXT("BusCheckbox", "Utiliser le Message Bus d'Unreal"))
-				]
+				MakeCheckBox(
+					LOCTEXT("UseBus", "Use Unreal's Message Bus"),
+					LOCTEXT("UseBusTooltip", "Goes through Unreal's internal Message Bus (UdpMessaging) instead of a TCP port.\nEditors on the local network find each other: the link has no IP address."),
+					[]() { return Settings()->bUseMessageBus; }, [](bool b) { Settings()->bUseMessageBus = b; }, IdleOnly)
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
@@ -108,18 +135,18 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 						.MinValue(1024)
 						.MaxValue(65535)
 						.Delta(1)
-						.Value_Lambda([this]() { return Port; })
-						.OnValueChanged_Lambda([this](int32 NewPort) { Port = NewPort; })
-						.IsEnabled(this, &SCollabPanel::IsPortEnabled)
+						.Value_Lambda([]() { return Settings()->DefaultPort; })
+						.OnValueCommitted_Lambda([](int32 Port, ETextCommit::Type) { Settings()->DefaultPort = Port; SaveSettings(); })
+						.IsEnabled_Lambda([this]() { return IsIdle() && !Settings()->bUseMessageBus; })
 					]
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
 				[
 					SNew(SButton)
-					.Text(LOCTEXT("HostButton", "Créer une session"))
+					.Text(LOCTEXT("HostButton", "Host a session"))
 					.OnClicked(this, &SCollabPanel::OnHostClicked)
-					.IsEnabled(this, &SCollabPanel::IsIdle)
+					.IsEnabled(IdleOnly)
 				]
 			]
 			+ SVerticalBox::Slot()
@@ -127,31 +154,26 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 			.Padding(0.f, Gap, 0.f, 0.f)
 			[
 				SNew(SHorizontalBox)
-				.Visibility(this, &SCollabPanel::GetInviteVisibility)
+				.Visibility_Lambda([this]() { return Session->GetInviteLink().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
 				+ SHorizontalBox::Slot()
 				.FillWidth(1.f)
 				.Padding(0.f, 0.f, Edge, 0.f)
 				[
 					SNew(SEditableTextBox)
-					.Text(this, &SCollabPanel::GetInviteLinkText)
+					.Text_Lambda([this]() { return FText::FromString(Session->GetInviteLink()); })
 					.IsReadOnly(true)
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
 				[
 					SNew(SButton)
-					.Text(LOCTEXT("CopyButton", "Copier"))
+					.Text(LOCTEXT("CopyButton", "Copy"))
 					.OnClicked(this, &SCollabPanel::OnCopyLinkClicked)
 				]
 			]
 
 			// Join
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			.Padding(0.f, SectionGap, 0.f, Gap)
-			[
-				MakeHeader(LOCTEXT("JoinHeader", "Rejoindre"))
-			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, SectionGap, 0.f, Gap) [ MakeHeader(LOCTEXT("JoinHeader", "Join")) ]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			[
@@ -161,26 +183,21 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 				.Padding(0.f, 0.f, Edge, 0.f)
 				[
 					SAssignNew(LinkBox, SEditableTextBox)
-					.HintText(LOCTEXT("LinkHint", "udcollab://192.168.1.12:7777/K3F9 ou udcollab://bus/K3F9"))
-					.IsEnabled(this, &SCollabPanel::IsIdle)
+					.HintText(LOCTEXT("LinkHint", "udcollab://192.168.1.12:7777/CODE or udcollab://bus/CODE"))
+					.IsEnabled(IdleOnly)
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
 				[
 					SNew(SButton)
-					.Text(LOCTEXT("JoinButton", "Rejoindre"))
+					.Text(LOCTEXT("JoinButton", "Join"))
 					.OnClicked(this, &SCollabPanel::OnJoinClicked)
-					.IsEnabled(this, &SCollabPanel::IsIdle)
+					.IsEnabled(IdleOnly)
 				]
 			]
 
 			// Session
-			+ SVerticalBox::Slot()
-			.AutoHeight()
-			.Padding(0.f, SectionGap, 0.f, Gap)
-			[
-				MakeHeader(LOCTEXT("SessionHeader", "Session"))
-			]
+			+ SVerticalBox::Slot().AutoHeight().Padding(0.f, SectionGap, 0.f, Gap) [ MakeHeader(LOCTEXT("SessionHeader", "Session")) ]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			[
@@ -194,39 +211,35 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 			.Padding(0.f, Gap, 0.f, 0.f)
 			[
 				SNew(STextBlock)
-				.Text(this, &SCollabPanel::GetLevelWarningText)
-				.ColorAndOpacity(FStyleColors::Warning)
-				.Visibility(this, &SCollabPanel::GetLevelWarningVisibility)
+				.Text(LOCTEXT("SaveLocked", "Only the host saves the level during the session. Your edits reach the host, who saves them."))
+				.TextStyle(FAppStyle::Get(), "NormalText.Subdued")
 				.AutoWrapText(true)
+				.Visibility_Lambda([this]() { return Session->IsSavingLocked() ? EVisibility::Visible : EVisibility::Collapsed; })
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			.Padding(0.f, Gap, 0.f, 0.f)
 			[
 				SNew(SHorizontalBox)
-				.Visibility(this, &SCollabPanel::GetPeerVisibility)
-				// Legend: same color as the peer's camera and boxes in the viewport
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.VAlign(VAlign_Center)
-				.Padding(0.f, 0.f, Edge, 0.f)
-				[
-					SNew(SBox)
-					.WidthOverride(10.f)
-					.HeightOverride(10.f)
-					[
-						SNew(SImage)
-						.Image(FAppStyle::GetBrush("WhiteBrush"))
-						.ColorAndOpacity_Lambda([]() { return FSlateColor(FCollabSession::GetPeerColor()); })
-					]
-				]
+				.Visibility_Lambda([this]() { return Session->IsLevelDiverged() ? EVisibility::Visible : EVisibility::Collapsed; })
 				+ SHorizontalBox::Slot()
 				.FillWidth(1.f)
 				.VAlign(VAlign_Center)
 				[
 					SNew(STextBlock)
-					.Text(this, &SCollabPanel::GetPeerText)
+					.Text(LOCTEXT("Diverged", "Your level no longer matches the host's."))
+					.ColorAndOpacity(FStyleColors::Warning)
 					.AutoWrapText(true)
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				.Padding(Edge, 0.f, 0.f, 0.f)
+				[
+					SNew(SButton)
+					.Text(LOCTEXT("Resync", "Resync from host"))
+					.ToolTipText(LOCTEXT("ResyncTooltip", "Replaces every actor that differs from the host's level with the host's version (one undo step)."))
+					.OnClicked(this, &SCollabPanel::OnResyncClicked)
+					.IsEnabled_Lambda([this]() { return Session->CanResync(); })
 				]
 			]
 			+ SVerticalBox::Slot()
@@ -234,57 +247,147 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 			.Padding(0.f, Gap, 0.f, 0.f)
 			[
 				SNew(STextBlock)
-				.Text(this, &SCollabPanel::GetFollowedText)
-				.TextStyle(FAppStyle::Get(), "NormalText.Subdued")
-				.Visibility(this, &SCollabPanel::GetFollowedVisibility)
+				.Text_Lambda([this]() { return Session->GetEditWarning(); })
+				.ColorAndOpacity(FStyleColors::Warning)
+				.AutoWrapText(true)
+				.Visibility_Lambda([this]() { return Session->GetEditWarning().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible; })
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			.Padding(0.f, Edge, 0.f, 0.f)
 			[
-				SNew(SHorizontalBox)
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.Padding(0.f, 0.f, Edge, 0.f)
-				[
-					SNew(SButton)
-					.Text(this, &SCollabPanel::GetFollowButtonText)
-					.ToolTipText(LOCTEXT("FollowTooltip", "Ta vue suit la sienne en plein écran. Pour juste jeter un œil, sélectionne sa caméra : l'aperçu s'affiche dans le coin du viewport."))
-					.OnClicked(this, &SCollabPanel::OnFollowClicked)
-					.Visibility(this, &SCollabPanel::GetPeerVisibility)
-				]
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				.Padding(0.f, 0.f, Edge, 0.f)
-				[
-					SNew(SButton)
-					.Text(LOCTEXT("GoToPeerButton", "Aller à sa caméra"))
-					.OnClicked(this, &SCollabPanel::OnGoToPeerClicked)
-					.Visibility(this, &SCollabPanel::GetPeerVisibility)
-				]
-				+ SHorizontalBox::Slot()
-				.AutoWidth()
-				[
-					SNew(SButton)
-					.Text(LOCTEXT("DisconnectButton", "Déconnecter"))
-					.OnClicked(this, &SCollabPanel::OnDisconnectClicked)
-					.IsEnabled(this, &SCollabPanel::IsActive)
-				]
+				SAssignNew(ParticipantList, SVerticalBox)
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0.f, Edge, 0.f, 0.f)
+			.HAlign(HAlign_Left)
+			[
+				SNew(SButton)
+				.Text_Lambda([this]() { return Session->GetPhase() == FCollabSession::EPhase::Hosting ? LOCTEXT("CloseSession", "Close session") : LOCTEXT("LeaveSession", "Leave session"); })
+				.OnClicked(this, &SCollabPanel::OnLeaveClicked)
+				.IsEnabled_Lambda([this]() { return !IsIdle(); })
 			]
 		]
 	];
 }
 
-void SCollabPanel::ApplyLocalName()
+void SCollabPanel::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
 {
-	const FString Name = NameBox->GetText().ToString().TrimStartAndEnd();
-	Session->LocalName = Name.IsEmpty() ? FString(FPlatformProcess::UserName()) : Name;
+	SCompoundWidget::Tick(AllottedGeometry, InCurrentTime, InDeltaTime);
+
+	Participants = Session->GetParticipants();
+	if (ShownRosterVersion != Session->GetRosterVersion())
+	{
+		ShownRosterVersion = Session->GetRosterVersion();
+		RebuildParticipants();
+	}
+}
+
+const FCollabParticipantInfo* SCollabPanel::FindParticipant(int32 Id) const
+{
+	return Participants.FindByPredicate([Id](const FCollabParticipantInfo& Info) { return Info.Id == Id; });
+}
+
+void SCollabPanel::RebuildParticipants()
+{
+	ParticipantList->ClearChildren();
+	for (const FCollabParticipantInfo& Info : Participants)
+	{
+		ParticipantList->AddSlot()
+		.AutoHeight()
+		.Padding(0.f, 0.f, 0.f, CollabPanel::Gap)
+		[
+			MakeParticipantRow(Info)
+		];
+	}
+}
+
+TSharedRef<SWidget> SCollabPanel::MakeParticipantRow(const FCollabParticipantInfo& Info)
+{
+	using namespace CollabPanel;
+	const int32 Id = Info.Id;
+
+	return SNew(SHorizontalBox)
+		// Legend: same color as their camera and the tint on what they select
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.VAlign(VAlign_Center)
+		.Padding(0.f, 0.f, Edge, 0.f)
+		[
+			SNew(SBox)
+			.WidthOverride(10.f)
+			.HeightOverride(10.f)
+			[
+				SNew(SImage)
+				.Image(FAppStyle::GetBrush("WhiteBrush"))
+				.ColorAndOpacity(Info.Color)
+			]
+		]
+		+ SHorizontalBox::Slot()
+		.FillWidth(1.f)
+		.VAlign(VAlign_Center)
+		[
+			SNew(STextBlock)
+			.AutoWrapText(true)
+			.Text_Lambda([this, Id]()
+			{
+				const FCollabParticipantInfo* Current = FindParticipant(Id);
+				if (!Current)
+				{
+					return FText::GetEmpty();
+				}
+				FText Text = FText::Format(LOCTEXT("ParticipantLine", "{0}{1} · {2} selected"),
+					FText::FromString(Current->Name),
+					Current->bIsHost ? LOCTEXT("HostSuffix", " (host)") : FText::GetEmpty(),
+					FText::AsNumber(Current->SelectionCount));
+				if (Current->UnresolvedCount > 0)
+				{
+					Text = FText::Format(LOCTEXT("Unresolved", "{0} (+{1} not found here)"), Text, FText::AsNumber(Current->UnresolvedCount));
+				}
+				if (Current->bFollowsMe)
+				{
+					Text = FText::Format(LOCTEXT("FollowsYou", "{0} · follows your view"), Text);
+				}
+				if (Current->bOnOtherLevel)
+				{
+					Text = FText::Format(LOCTEXT("OtherLevel", "{0} · on another level"), Text);
+				}
+				if (Current->bDiverged)
+				{
+					Text = FText::Format(LOCTEXT("TheirLevelDiffers", "{0} · their level differs"), Text);
+				}
+				return Text;
+			})
+		]
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.Padding(Edge, 0.f, 0.f, 0.f)
+		[
+			SNew(SButton)
+			.Text_Lambda([this, Id]() { return Session->GetFollowedId() == Id ? LOCTEXT("StopFollowing", "Stop") : LOCTEXT("Follow", "Follow"); })
+			.ToolTipText(LOCTEXT("FollowTooltip", "Your view follows theirs. To just peek, select their camera in the viewport: Unreal shows its preview in a corner."))
+			.OnClicked_Lambda([this, Id]()
+			{
+				Session->GetFollowedId() == Id ? Session->StopFollowing() : Session->Follow(Id);
+				return FReply::Handled();
+			})
+			.IsEnabled_Lambda([this, Id]() { const FCollabParticipantInfo* Current = FindParticipant(Id); return Current && Current->bHasCamera; })
+		]
+		+ SHorizontalBox::Slot()
+		.AutoWidth()
+		.Padding(Gap, 0.f, 0.f, 0.f)
+		[
+			SNew(SButton)
+			.Text(LOCTEXT("GoTo", "Go to"))
+			.OnClicked_Lambda([this, Id]() { Session->GoTo(Id); return FReply::Handled(); })
+			.IsEnabled_Lambda([this, Id]() { const FCollabParticipantInfo* Current = FindParticipant(Id); return Current && Current->bHasCamera; })
+		];
 }
 
 FReply SCollabPanel::OnHostClicked()
 {
-	ApplyLocalName();
-	Session->Host(Port);
+	Session->Host();
 	return FReply::Handled();
 }
 
@@ -296,77 +399,25 @@ FReply SCollabPanel::OnCopyLinkClicked()
 
 FReply SCollabPanel::OnJoinClicked()
 {
-	ApplyLocalName();
 	Session->Join(LinkBox->GetText().ToString());
 	return FReply::Handled();
 }
 
-FReply SCollabPanel::OnFollowClicked()
+FReply SCollabPanel::OnLeaveClicked()
 {
-	Session->SetFollowPeer(!Session->IsFollowingPeer());
+	Session->Leave();
 	return FReply::Handled();
 }
 
-FText SCollabPanel::GetFollowButtonText() const
+FReply SCollabPanel::OnResyncClicked()
 {
-	return Session->IsFollowingPeer() ? LOCTEXT("StopFollowing", "Arrêter de suivre") : LOCTEXT("Follow", "Suivre sa vue");
-}
-
-EVisibility SCollabPanel::GetFollowedVisibility() const
-{
-	return Session->GetState() == FCollabSession::EState::Connected && Session->IsPeerFollowingMe() ? EVisibility::Visible : EVisibility::Collapsed;
-}
-
-FText SCollabPanel::GetFollowedText() const
-{
-	return FText::Format(LOCTEXT("PeerFollowsYou", "{0} suit ta vue."), FText::FromString(Session->GetPeerName()));
-}
-
-FReply SCollabPanel::OnGoToPeerClicked()
-{
-	Session->GoToPeerCamera();
-	return FReply::Handled();
-}
-
-FReply SCollabPanel::OnDisconnectClicked()
-{
-	Session->Disconnect();
+	Session->RequestResync();
 	return FReply::Handled();
 }
 
 bool SCollabPanel::IsIdle() const
 {
-	return Session->GetState() == FCollabSession::EState::Idle;
-}
-
-bool SCollabPanel::IsPortEnabled() const
-{
-	return IsIdle() && !Session->bUseMessageBus;
-}
-
-bool SCollabPanel::IsActive() const
-{
-	return !IsIdle();
-}
-
-EVisibility SCollabPanel::GetInviteVisibility() const
-{
-	return Session->GetInviteLink().IsEmpty() ? EVisibility::Collapsed : EVisibility::Visible;
-}
-
-EVisibility SCollabPanel::GetPeerVisibility() const
-{
-	return Session->GetState() == FCollabSession::EState::Connected ? EVisibility::Visible : EVisibility::Collapsed;
-}
-
-EVisibility SCollabPanel::GetLevelWarningVisibility() const
-{
-	return Session->GetState() == FCollabSession::EState::Connected && Session->HasLevelMismatch() ? EVisibility::Visible : EVisibility::Collapsed;
-}
-
-FText SCollabPanel::GetInviteLinkText() const
-{
-	return FText::FromString(Session->GetInviteLink());
+	return Session->IsIdle();
 }
 
 FText SCollabPanel::GetStatusText() const
@@ -383,24 +434,6 @@ FSlateColor SCollabPanel::GetStatusColor() const
 	case FCollabSession::EStatusKind::Error:	return FStyleColors::Error;
 	default:									return FSlateColor::UseForeground();
 	}
-}
-
-FText SCollabPanel::GetPeerText() const
-{
-	FText Text = FText::Format(LOCTEXT("PeerInfo", "{0} : {1} {1}|plural(one=acteur sélectionné,other=acteurs sélectionnés)"),
-		FText::FromString(Session->GetPeerName()), Session->GetPeerSelectionCount());
-
-	if (Session->GetPeerUnresolvedCount() > 0)
-	{
-		Text = FText::Format(LOCTEXT("PeerInfoUnresolved", "{0} (+{1} introuvable(s) chez toi)"), Text, Session->GetPeerUnresolvedCount());
-	}
-	return Text;
-}
-
-FText SCollabPanel::GetLevelWarningText() const
-{
-	return FText::Format(LOCTEXT("LevelMismatch", "Attention : l'autre est sur « {0} ». Ouvrez le même niveau pour voir sa sélection."),
-		FText::FromString(Session->GetPeerLevel()));
 }
 
 #undef LOCTEXT_NAMESPACE

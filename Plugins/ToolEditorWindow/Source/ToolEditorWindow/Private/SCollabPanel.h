@@ -7,8 +7,10 @@
 
 class FCollabSession;
 class SEditableTextBox;
+class SVerticalBox;
+struct FCollabParticipantInfo;
 
-/** UI for creating / joining a presence session. All the logic lives in FCollabSession. */
+/** UI for hosting / joining a session and seeing who's in it. All the logic lives in FCollabSession. */
 class SCollabPanel : public SCompoundWidget
 {
 public:
@@ -16,34 +18,27 @@ public:
 	SLATE_END_ARGS()
 
 	void Construct(const FArguments& InArgs, const TSharedRef<FCollabSession>& InSession);
+	virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
 
 private:
+	void RebuildParticipants();
+	TSharedRef<SWidget> MakeParticipantRow(const FCollabParticipantInfo& Info);
+	const FCollabParticipantInfo* FindParticipant(int32 Id) const;
+
 	FReply OnHostClicked();
 	FReply OnCopyLinkClicked();
 	FReply OnJoinClicked();
-	FReply OnGoToPeerClicked();
-	FReply OnFollowClicked();
-	FReply OnDisconnectClicked();
-
-	void ApplyLocalName();
+	FReply OnLeaveClicked();
+	FReply OnResyncClicked();
 
 	bool IsIdle() const;
-	bool IsActive() const;
-	bool IsPortEnabled() const;
-	EVisibility GetInviteVisibility() const;
-	EVisibility GetPeerVisibility() const;
-	EVisibility GetLevelWarningVisibility() const;
-	FText GetInviteLinkText() const;
 	FText GetStatusText() const;
 	FSlateColor GetStatusColor() const;
-	FText GetPeerText() const;
-	FText GetLevelWarningText() const;
-	FText GetFollowButtonText() const;
-	FText GetFollowedText() const;
-	EVisibility GetFollowedVisibility() const;
 
 	TSharedPtr<FCollabSession> Session;
-	TSharedPtr<SEditableTextBox> NameBox;
 	TSharedPtr<SEditableTextBox> LinkBox;
-	int32 Port = 7777;
+	TSharedPtr<SVerticalBox> ParticipantList;
+	uint32 ShownRosterVersion = MAX_uint32;
+	/** Refreshed every tick for the rows' text. */
+	TArray<FCollabParticipantInfo> Participants;
 };

@@ -49,6 +49,7 @@ public class ToolEditorWindow : ModuleRules
 				"Json",
 				"Messaging",
 				"MessagingCommon",
+				"DeveloperSettings",
 				// ... add private dependencies that you statically link with here ...	
 			}
 			);
