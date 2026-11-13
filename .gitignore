@@ -73,6 +73,10 @@ Plugins/**/Intermediate/*
 
 # Cache files for the editor to use
 DerivedDataCache/*
+# clangd
+compile_commands.json
+.cache/
+
 # AI assistants and MCP
 .claude/
 .codex/

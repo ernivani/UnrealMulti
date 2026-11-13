@@ -1,0 +1,9 @@
+CompileFlags:
+  CompilationDatabase: .
+  # GCC-only / UE-specific flags clangd doesn't understand
+  Remove: [-Werror, -fdiagnostics-absolute-paths, -fno-delete-null-pointer-checks, -Xclang*, -ffp-contract=*]
+Index:
+  Background: Build
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None

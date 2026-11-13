@@ -12,6 +12,13 @@
 	"settings": {
 		"js/ts.tsc.autoDetect": "off",
 		"npm.autoDetect": "off",
+		"clangd.arguments": [
+			"--compile-commands-dir=/home/ernicani/Documents/code/test/Tools",
+			"--header-insertion=never",
+			"--background-index",
+			"-j=8"
+		],
+		"C_Cpp.intelliSenseEngine": "disabled",
 		"terminal.integrated.env.linux": {
 			"PATH": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64:${env:PATH}",
 			"DOTNET_ROOT": "/home/ernicani/UnrealEngine-5.8.2/Engine/Binaries/ThirdParty/DotNet/10.0/linux-x64",
