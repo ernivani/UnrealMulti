@@ -19,6 +19,7 @@ public:
 		int32 Applied = 0;
 		int32 Unresolved = 0;
 		TArray<FString> Unsynced;
+		TArray<TWeakObjectPtr<AActor>> EditedActors;
 	};
 
 	FCollabLevelSync();

@@ -49,13 +49,15 @@ L'invité n'a rien à choisir : le lien dit comment se connecter.
 - **Modifier pendant que quelqu'un joue** : les déplacements, propriétés, créations et suppressions des autres arrivent aussi **dans ton PIE en cours**, en direct (pas seulement dans ton niveau d'éditeur). Dans le jeu, un objet Static déplacé devient Movable (sinon Unreal refuse de le bouger) ; le niveau, lui, n'est pas modifié. Ces changements dans le jeu ne vont pas dans l'historique Ctrl+Z.
 - **Voir le playtest des autres** : pendant son PIE, son personnage (Manny, ou le mesh de son pawn) apparaît dans ton niveau et bouge en temps réel, animé, avec « Nom (playing) » au-dessus. Seule la pose du squelette circule (~15 fois par seconde, quelques Ko), pas de vidéo. Le fantôme n'est jamais sauvegardé ni synchronisé, et disparaît dès que son PIE s'arrête. **Si vous jouez tous les deux**, chacun voit le personnage de l'autre directement dans son jeu (sans collision : on se traverse) ; quand tu arrêtes ton PIE, il revient dans ton niveau d'éditeur.
 - **Follow** : ta vue suit la sienne, et il voit « follows your view ». **Go to** : ta vue va une fois à sa position.
+- **Pointer un endroit** : un **clic molette** (sans bouger la souris) dans le viewport pose un marqueur à ta couleur à cet endroit, pendant 6 s. Les autres voient une bulle « … pinged a spot » avec **Go there**. Seulement pendant une session et hors Play ; glisser avec la molette déplace toujours la vue.
+- **Un objet à la fois** : si quelqu'un est en train de modifier un objet, tu ne peux pas le prendre en même temps : il se désélectionne chez toi, avec une bulle « Léna is editing Cube ». Si vous commencez exactement en même temps, l'hôte garde la main.
 - **Modifications** (si la synchronisation est active) : tout passe par le système de transactions de l'éditeur, donc gizmo, panneau Details, création, suppression, copier-coller, **Ctrl+Z et Ctrl+Y**. Une modification reçue apparaît dans ton historique sous le nom « Collab: change by … ».
 - **Seul l'hôte enregistre le niveau.** Chez un invité, la sauvegarde du niveau de la session est bloquée : deux copies du même `.umap` enregistrées chacune de son côté feraient un conflit impossible à fusionner. Les modifications des invités arrivent chez l'hôte, qui enregistre et commit.
 - **Niveau qui diverge.** Toutes les 3 s, l'hôte envoie une empreinte de son niveau. Si celle d'un invité diffère deux fois de suite, l'invité voit « Your level no longer matches the host's » et un bouton **Resync from host**, qui remplace les acteurs différents par la version de l'hôte en une seule étape d'annulation.
 
 ### Workflow conseillé
 
-1. Tout le monde part du **même commit** du niveau. Sinon, utiliser **Resync from host** après avoir rejoint.
+1. En rejoignant, ton niveau est automatiquement remis à l'identique de celui de l'hôte (seulement les acteurs qui diffèrent). Partir du même commit reste plus rapide.
 2. On travaille ensemble ; **l'hôte enregistre** et commit.
 3. Les invités quittent la session puis récupèrent le commit de l'hôte (`git pull`), sans enregistrer leur copie.
 
@@ -107,5 +109,5 @@ journalctl -u collab-relay -f      # sessions ouvertes, invités connectés
 - **Modifications trop lourdes** (landscape sculpté, gros BSP, peinture de foliage) : elles ne sont pas envoyées. Les autres voient un avertissement et peuvent se resynchroniser ou recharger le niveau après la session.
 - **L'empreinte** compare l'existence, la classe et la position de chaque acteur, pas toutes ses propriétés. Un écart portant seulement sur une propriété n'est donc pas détecté.
 - **Acteurs non chargés** (cellules World Partition déchargées chez l'un) : les sélections et modifications qui les visent sont ignorées chez l'autre et comptées comme « not found here ».
-- **Même objet modifié en même temps** par deux personnes : la dernière modification l'emporte.
+- **Reconnexion** : un invité dont la connexion coupe réessaie seul pendant 30 s, puis se remet à niveau. Si l'hôte perd le relais, il s'y réinscrit avec le même code pendant 2 min : le lien déjà envoyé reste bon.
 - **Deux éditeurs sur le même PC** consomment beaucoup de mémoire vidéo : lancer le second avec `-ExecCmds="Scalability 0"`.

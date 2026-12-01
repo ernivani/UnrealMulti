@@ -285,13 +285,22 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("PingHint", "Middle-click in the viewport to show the others a spot."))
+				.TextStyle(FAppStyle::Get(), "NormalText.Subdued")
+				.AutoWrapText(true)
+				.Visibility_Lambda([this]() { return VisibleIf(Session->IsInSession()); })
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
 			.Padding(0.f, Edge, 0.f, 0.f)
 			.HAlign(HAlign_Left)
 			[
 				SNew(SButton)
-				.Text_Lambda([this]() { return Session->GetPhase() == FCollabSession::EPhase::Hosting ? LOCTEXT("CloseSession", "Close session") : LOCTEXT("LeaveSession", "Leave session"); })
+				.Text(this, &SCollabPanel::GetLeaveText)
 				.OnClicked(this, &SCollabPanel::OnLeaveClicked)
-				.IsEnabled_Lambda([this]() { return !IsIdle(); })
+				.IsEnabled_Lambda([this]() { return !IsIdle() || Session->IsReconnecting(); })
 			]
 		]
 	];
@@ -390,6 +399,15 @@ bool SCollabPanel::HasCamera(int32 Id) const
 bool SCollabPanel::IsIdle() const
 {
 	return Session->IsIdle();
+}
+
+FText SCollabPanel::GetLeaveText() const
+{
+	if (Session->IsReconnecting() && IsIdle())
+	{
+		return LOCTEXT("StopReconnecting", "Stop reconnecting");
+	}
+	return Session->GetPhase() == FCollabSession::EPhase::Hosting ? LOCTEXT("CloseSession", "Close session") : LOCTEXT("LeaveSession", "Leave session");
 }
 
 FSlateColor SCollabPanel::GetStatusColor() const

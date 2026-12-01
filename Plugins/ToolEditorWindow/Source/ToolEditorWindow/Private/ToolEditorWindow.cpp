@@ -1,7 +1,9 @@
 #include "ToolEditorWindow.h"
 
 #include "Session/CollabSession.h"
+#include "Framework/Application/SlateApplication.h"
 #include "ToolMenus.h"
+#include "UI/CollabPingClick.h"
 #include "UI/SCollabPanel.h"
 #include "UI/ToolEditorWindowCommands.h"
 #include "UI/ToolEditorWindowStyle.h"
@@ -21,6 +23,9 @@ void FToolEditorWindowModule::StartupModule()
 	Commands = MakeShared<FUICommandList>();
 	Commands->MapAction(FToolEditorWindowCommands::Get().OpenPluginWindow, FExecuteAction::CreateRaw(this, &FToolEditorWindowModule::OpenPanel));
 
+	PingClick = MakeShared<FCollabPingClick>(Session);
+	FSlateApplication::Get().RegisterInputPreProcessor(PingClick);
+
 	UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FToolEditorWindowModule::RegisterMenus));
 
 	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(CollabPanelTabName, FOnSpawnTab::CreateRaw(this, &FToolEditorWindowModule::SpawnPanelTab))
@@ -31,6 +36,11 @@ void FToolEditorWindowModule::StartupModule()
 void FToolEditorWindowModule::ShutdownModule()
 {
 	Session.Reset();
+	if (FSlateApplication::IsInitialized())
+	{
+		FSlateApplication::Get().UnregisterInputPreProcessor(PingClick);
+	}
+	PingClick.Reset();
 	UToolMenus::UnRegisterStartupCallback(this);
 	UToolMenus::UnregisterOwner(this);
 	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(CollabPanelTabName);

@@ -70,6 +70,15 @@ namespace CollabViewport
 		Label->SetWorldScale3D(FVector(Scale));
 	}
 
+	void FocusOn(const FVector& Location)
+	{
+		if (FLevelEditorViewportClient* Client = GetPerspectiveClient())
+		{
+			Client->SetViewLocation(Location - Client->GetViewRotation().Vector() * 600.0);
+			Client->Invalidate();
+		}
+	}
+
 	void DestroyActor(AActor* Actor)
 	{
 		if (!Actor)

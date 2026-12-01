@@ -58,6 +58,7 @@ public:
 	EPhase GetPhase() const { return Phase; }
 	bool IsIdle() const { return Phase == EPhase::Idle; }
 	bool IsInSession() const { return Phase == EPhase::Hosting || Phase == EPhase::Joined; }
+	bool IsReconnecting() const { return bReconnecting; }
 	FText GetStatusText() const { return StatusText; }
 	EStatusKind GetStatusKind() const { return StatusKind; }
 	FString GetInviteLink() const;
@@ -77,6 +78,8 @@ public:
 	void StopFollowing();
 	int32 GetFollowedId() const { return FollowedId; }
 	void GoTo(int32 ParticipantId) const;
+
+	void PingAtCursor();
 
 	virtual void Tick(float DeltaTime) override;
 	virtual ETickableTickType GetTickableTickType() const override { return ETickableTickType::Always; }
@@ -110,6 +113,25 @@ private:
 		TSharedPtr<FCollabAvatar> Avatar;
 	};
 
+	struct FEditHold
+	{
+		int32 ParticipantId = INDEX_NONE;
+		double Until = 0.0;
+	};
+
+	struct FPing
+	{
+		int32 ParticipantId = INDEX_NONE;
+		FVector Location = FVector::ZeroVector;
+		double Until = 0.0;
+	};
+
+	struct FQueuedEdit
+	{
+		FString Author;
+		TArray<TSharedPtr<FJsonValue>> Ops;
+	};
+
 	struct FGuestLink
 	{
 		TUniquePtr<FCollabConnection> Connection;
@@ -122,9 +144,16 @@ private:
 	void EnterIdle();
 	bool HasRecipients() const;
 	bool IsOnHostLevel() const;
+	bool IsOnMyLevel(const FParticipant& Participant) const;
+
+	bool StartJoin(const FString& InviteLink);
+	void LoseHostConnection(const FText& Reason);
+	void TickReconnect(double Now);
+	FString GetHostName() const;
 
 	void TickHost(double Now);
 	void TickRelay(double Now);
+	void RetryRelay(double Now);
 	void AddGuestLink(TUniquePtr<FCollabConnection> Connection, double Now);
 	void HandleGuestMessage(int32 LinkIndex, const FString& Json);
 	void AcceptGuest(FGuestLink& Link, const FJsonObject& Hello);
@@ -160,7 +189,14 @@ private:
 	void RemoveParticipant(int32 Id);
 	void ApplyState(FParticipant& Participant, const FJsonObject& Message);
 	void ApplyEdit(const FJsonObject& Message, int32 AuthorId);
+	void ApplyOps(const TArray<TSharedPtr<FJsonValue>>& Ops, const FString& AuthorName, int32 AuthorId);
+	void QueueEditsForClosedLevels(TArray<TSharedPtr<FJsonValue>>& Ops, const FString& AuthorName);
+	void ApplyQueuedEdits();
+	void OnLocalLevelChanged();
 	void ApplyAvatar(FParticipant& Participant, const FJsonObject& Message);
+	void HoldEditedActors(const FCollabLevelSync::FApplyResult& Result, int32 AuthorId);
+	void YieldHeldActors(TArray<AActor*>& SelectedActors, double Now);
+	void RememberLocalEdits(const TArray<TSharedPtr<FJsonValue>>& Ops, double Now);
 	TSharedRef<FJsonObject> MakeFullState(const FParticipant& Participant) const;
 
 	void UpdateParticipantVisuals(FParticipant& Participant);
@@ -173,6 +209,9 @@ private:
 	void UpdateLabels();
 	void TickAvatars(float DeltaTime, double Now);
 	void FollowTick(float DeltaTime);
+	void ShowPing(int32 ParticipantId, const FVector& Location, bool bNotify);
+	void TickPings(double Now);
+	void RedrawPings();
 	void OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources);
 
 	static UWorld* GetEditorWorld();
@@ -206,6 +245,14 @@ private:
 	double HostLastHeard = 0.0;
 	double LastHelloTime = 0.0;
 	bool bHelloSent = false;
+	bool bJoinResync = false;
+	FString LastInviteLink;
+	bool bReconnecting = false;
+	double ReconnectDeadline = 0.0;
+	double NextReconnectAttempt = 0.0;
+	bool bRelayRecovering = false;
+	double RelayRetryAt = 0.0;
+	double RelayRetryDeadline = 0.0;
 
 	TArray<TPair<TUniquePtr<FCollabConnection>, double>> Retired;
 
@@ -237,5 +284,11 @@ private:
 	int32 FollowedId = INDEX_NONE;
 	TMap<TWeakObjectPtr<UPrimitiveComponent>, FColor> AppliedHighlights;
 	TWeakObjectPtr<UWorld> DrawnWorld;
+	TMap<TWeakObjectPtr<AActor>, FEditHold> HeldActors;
+	TMap<TWeakObjectPtr<AActor>, double> LocalEditTimes;
+	TArray<FPing> Pings;
+	FString ShownLevel;
+	bool bWasOnHostLevel = false;
+	TMap<FString, TArray<FQueuedEdit>> QueuedEdits;
 	FDelegateHandle WorldCleanupHandle;
 };

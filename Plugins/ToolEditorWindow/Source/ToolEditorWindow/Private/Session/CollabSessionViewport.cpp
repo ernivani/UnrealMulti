@@ -8,8 +8,11 @@
 #include "Editor.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "Framework/Notifications/NotificationManager.h"
 #include "LevelEditorViewport.h"
+#include "Protocol/CollabProtocol.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Widgets/Notifications/SNotificationList.h"
 #include "Session/CollabAvatar.h"
 #include "Session/CollabViewport.h"
 #include "UI/CollabSettings.h"
@@ -19,6 +22,11 @@
 namespace CollabSessionViewport
 {
 	constexpr uint32 FrustumBatchBase = 0xC0110000;
+	constexpr uint32 PingBatchId = 0xC0120000;
+	constexpr double PingDuration = 6.0;
+	constexpr float PingRadius = 60.f;
+	constexpr float PingHeight = 300.f;
+	constexpr double PingReach = 1.0e6;
 	constexpr float FrustumLength = 150.f;
 	constexpr float SelectionOverlayOpacity = 0.4f;
 	constexpr float CameraLabelLift = 40.f;
@@ -108,6 +116,11 @@ void FCollabSession::UpdateParticipantVisuals(FParticipant& Participant)
 		DrawnWorld = World;
 	}
 
+	if (!IsOnMyLevel(Participant))
+	{
+		DestroyParticipantVisuals(Participant);
+		return;
+	}
 	if (ULineBatchComponent* Batcher = World->GetLineBatcher(UWorld::ELineBatcherType::ForegroundPersistent))
 	{
 		Batcher->ClearBatch(CollabSessionViewport::FrustumBatchId(Participant.Id));
@@ -372,6 +385,89 @@ void FCollabSession::OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCle
 	}
 	AppliedHighlights.Reset();
 	DrawnWorld.Reset();
+}
+
+void FCollabSession::PingAtCursor()
+{
+	FLevelEditorViewportClient* Client = CollabViewport::GetPerspectiveClient();
+	UWorld* World = GetEditorWorld();
+	if (!IsInSession() || !Client || !World)
+	{
+		return;
+	}
+
+	const FViewportCursorLocation Cursor = Client->GetCursorWorldLocationFromMousePos();
+	const FVector Start = Cursor.GetOrigin();
+	FHitResult Hit;
+	const bool bHit = World->LineTraceSingleByChannel(Hit, Start, Start + Cursor.GetDirection() * CollabSessionViewport::PingReach, ECC_Visibility, FCollisionQueryParams(SCENE_QUERY_STAT(CollabPing), true));
+	const FVector Location = bHit ? Hit.ImpactPoint : Start + Cursor.GetDirection() * 2000.0;
+
+	ShowPing(LocalId, Location, false);
+	const TSharedRef<FJsonObject> Ping = CollabProtocol::MakeMessage(TEXT("ping"));
+	Ping->SetNumberField(TEXT("from"), LocalId);
+	Ping->SetArrayField(TEXT("loc"), CollabProtocol::ToJson(Location));
+	SendToEveryone(Ping);
+}
+
+void FCollabSession::ShowPing(int32 ParticipantId, const FVector& Location, bool bNotify)
+{
+	const FParticipant* Sender = Participants.Find(ParticipantId);
+	if (Sender && !IsOnMyLevel(*Sender))
+	{
+		return;
+	}
+	Pings.Add({ ParticipantId, Location, FPlatformTime::Seconds() + CollabSessionViewport::PingDuration });
+	RedrawPings();
+
+	if (!bNotify || !Sender)
+	{
+		return;
+	}
+	FNotificationInfo Info(FText::Format(LOCTEXT("Pinged", "{0} pinged a spot"), FText::FromString(Sender->Name)));
+	Info.ExpireDuration = static_cast<float>(CollabSessionViewport::PingDuration);
+	Info.HyperlinkText = LOCTEXT("GoThere", "Go there");
+	Info.Hyperlink = FSimpleDelegate::CreateLambda([Location]() { CollabViewport::FocusOn(Location); });
+	FSlateNotificationManager::Get().AddNotification(Info);
+}
+
+void FCollabSession::TickPings(double Now)
+{
+	if (Pings.RemoveAll([Now](const FPing& Ping) { return Ping.Until < Now; }) > 0)
+	{
+		RedrawPings();
+	}
+}
+
+void FCollabSession::RedrawPings()
+{
+	using namespace CollabSessionViewport;
+
+	UWorld* Worlds[] = { GetEditorWorld(), GEditor ? GEditor->PlayWorld.Get() : nullptr };
+	for (UWorld* World : Worlds)
+	{
+		ULineBatchComponent* Batcher = World ? World->GetLineBatcher(UWorld::ELineBatcherType::ForegroundPersistent) : nullptr;
+		if (!Batcher)
+		{
+			continue;
+		}
+		Batcher->ClearBatch(PingBatchId);
+
+		TArray<FBatchedLine> Lines;
+		for (const FPing& Ping : Pings)
+		{
+			const FLinearColor Color = GetParticipantColor(Ping.ParticipantId);
+			Lines.Emplace(Ping.Location, Ping.Location + FVector(0.f, 0.f, PingHeight), Color, -1.f, 4.f, SDPG_Foreground, PingBatchId);
+			constexpr int32 Segments = 24;
+			for (int32 Index = 0; Index < Segments; ++Index)
+			{
+				const float From = 2.f * PI * Index / Segments;
+				const float To = 2.f * PI * (Index + 1) / Segments;
+				Lines.Emplace(Ping.Location + FVector(FMath::Cos(From), FMath::Sin(From), 0.f) * PingRadius,
+					Ping.Location + FVector(FMath::Cos(To), FMath::Sin(To), 0.f) * PingRadius, Color, -1.f, 4.f, SDPG_Foreground, PingBatchId);
+			}
+		}
+		Batcher->DrawLines(Lines);
+	}
 }
 
 FText FCollabSession::MakeLabelText(const FParticipant& Participant)

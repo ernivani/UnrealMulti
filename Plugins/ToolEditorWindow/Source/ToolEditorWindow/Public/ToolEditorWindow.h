@@ -2,6 +2,7 @@
 
 #include "Modules/ModuleManager.h"
 
+class FCollabPingClick;
 class FCollabSession;
 class FSpawnTabArgs;
 class FUICommandList;
@@ -20,4 +21,5 @@ private:
 
 	TSharedPtr<FUICommandList> Commands;
 	TSharedPtr<FCollabSession> Session;
+	TSharedPtr<FCollabPingClick> PingClick;
 };

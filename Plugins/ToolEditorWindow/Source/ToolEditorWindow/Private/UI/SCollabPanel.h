@@ -23,6 +23,7 @@ private:
 	bool HasCamera(int32 Id) const;
 
 	bool IsIdle() const;
+	FText GetLeaveText() const;
 	FSlateColor GetStatusColor() const;
 
 	FReply OnHostClicked();

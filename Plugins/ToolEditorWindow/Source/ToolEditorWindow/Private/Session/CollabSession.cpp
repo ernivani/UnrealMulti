@@ -5,6 +5,7 @@
 #include "Editor.h"
 #include "Engine/Selection.h"
 #include "Engine/World.h"
+#include "Framework/Notifications/NotificationManager.h"
 #include "LevelEditorViewport.h"
 #include "Misc/Paths.h"
 #include "Protocol/CollabConnection.h"
@@ -13,6 +14,7 @@
 #include "Session/CollabViewport.h"
 #include "SocketSubsystem.h"
 #include "Styling/StyleColors.h"
+#include "Widgets/Notifications/SNotificationList.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogCollab, Log, All);
 
@@ -29,6 +31,38 @@ namespace
 	constexpr double BusHelloInterval = 1.0;
 	constexpr double FingerprintInterval = 3.0;
 	constexpr double RetireGracePeriod = 2.0;
+	constexpr double ReconnectWindow = 30.0;
+	constexpr double ReconnectInterval = 2.0;
+	constexpr double RelayRecoveryWindow = 120.0;
+	constexpr double RelayRetryInterval = 5.0;
+	constexpr double EditHoldDuration = 1.5;
+	constexpr int32 MaxQueuedOpsPerLevel = 50000;
+
+	FString GetOpPackage(const FJsonObject& Op)
+	{
+		FString Path;
+		if (!Op.TryGetStringField(TEXT("level"), Path))
+		{
+			Op.TryGetStringField(TEXT("path"), Path);
+		}
+		return FSoftObjectPath(Path).GetLongPackageName();
+	}
+
+	TSet<FString> GetOpenLevelPackages(const UWorld* World)
+	{
+		TSet<FString> Packages;
+		if (World)
+		{
+			for (const ULevel* Level : World->GetLevels())
+			{
+				if (Level)
+				{
+					Packages.Add(Level->GetOutermost()->GetName());
+				}
+			}
+		}
+		return Packages;
+	}
 	constexpr int32 MismatchesBeforeWarning = 2;
 	constexpr int32 OpsChunkBytes = 2 * 1024 * 1024;
 
@@ -132,7 +166,11 @@ bool FCollabSession::Host()
 bool FCollabSession::Join(const FString& InviteLink)
 {
 	Leave();
+	return StartJoin(InviteLink);
+}
 
+bool FCollabSession::StartJoin(const FString& InviteLink)
+{
 	CollabProtocol::FInviteLink Link;
 	FText Error;
 	if (!CollabProtocol::ParseInviteLink(InviteLink, Link, Error))
@@ -144,6 +182,7 @@ bool FCollabSession::Join(const FString& InviteLink)
 	LocalName = GetDefault<UCollabSettings>()->GetEffectiveName();
 	SessionCode = Link.Code;
 	Transport = Link.Transport;
+	LastInviteLink = InviteLink;
 
 	if (Transport == ECollabTransport::MessageBus)
 	{
@@ -184,6 +223,11 @@ bool FCollabSession::Join(const FString& InviteLink)
 
 void FCollabSession::Leave(const FText& Reason, EStatusKind ReasonKind)
 {
+	if (Reason.IsEmpty() && bReconnecting)
+	{
+		bReconnecting = false;
+		SetStatus(LOCTEXT("StatusIdle", "Not in a session."), EStatusKind::Info);
+	}
 	if (Phase == EPhase::Idle)
 	{
 		if (!Reason.IsEmpty())
@@ -294,11 +338,29 @@ void FCollabSession::Tick(float DeltaTime)
 	case EPhase::Hosting:	TickHost(Now); break;
 	case EPhase::Joining:	TickJoining(Now); break;
 	case EPhase::Joined:	TickJoined(Now); break;
-	case EPhase::Idle:		return;
+	case EPhase::Idle:
+		if (bReconnecting)
+		{
+			TickReconnect(Now);
+		}
+		return;
 	}
 
+	TickPings(Now);
 	if (IsInSession())
 	{
+		const FString Level = GetLocalLevelName();
+		if (Level != ShownLevel)
+		{
+			ShownLevel = Level;
+			OnLocalLevelChanged();
+		}
+		const bool bOnHostLevel = Phase == EPhase::Joined && IsOnHostLevel();
+		if (bOnHostLevel && !bWasOnHostLevel && CanResync())
+		{
+			RequestResync();
+		}
+		bWasOnHostLevel = bOnHostLevel;
 		SendLocalState(Now);
 		SendLocalAvatar(Now);
 		TickAvatars(DeltaTime, Now);
@@ -345,6 +407,15 @@ void FCollabSession::EnterIdle()
 	}
 	Participants.Reset();
 	ClearHighlights();
+	HeldActors.Reset();
+	LocalEditTimes.Reset();
+	Pings.Reset();
+	RedrawPings();
+	ShownLevel.Reset();
+	bWasOnHostLevel = false;
+	QueuedEdits.Reset();
+	bRelayRecovering = false;
+	bJoinResync = false;
 
 	LevelSync.SetCapturing(false);
 	LevelSync.UnlockSaving();
@@ -362,6 +433,11 @@ void FCollabSession::EnterIdle()
 bool FCollabSession::HasRecipients() const
 {
 	return Phase == EPhase::Joined || Guests.ContainsByPredicate([](const FGuestLink& Link) { return Link.Id != INDEX_NONE; });
+}
+
+bool FCollabSession::IsOnMyLevel(const FParticipant& Participant) const
+{
+	return Participant.Level.IsEmpty() || Participant.Level == GetLocalLevelName();
 }
 
 bool FCollabSession::IsOnHostLevel() const
@@ -387,6 +463,10 @@ void FCollabSession::TickHost(double Now)
 		{
 			return;
 		}
+	}
+	else if (bRelayRecovering)
+	{
+		RetryRelay(Now);
 	}
 	if (BusHub)
 	{
@@ -444,21 +524,30 @@ void FCollabSession::TickRelay(double Now)
 	switch (RelayHost->Update(Now, Arrivals))
 	{
 	case FCollabRelayHost::EState::Failed:
-		if (!bRelayOpen || Guests.IsEmpty())
+		if (!bRelayOpen && !bRelayRecovering)
 		{
 			Leave(RelayHost->GetError(), EStatusKind::Error);
 			return;
 		}
-		SetStatus(FText::Format(LOCTEXT("RelayLostKeep", "{0} Guests already here stay connected, new ones can't join: host again to get a new link."), RelayHost->GetError()), EStatusKind::Warning);
+		if (!bRelayRecovering)
+		{
+			bRelayRecovering = true;
+			RelayRetryDeadline = Now + RelayRecoveryWindow;
+			SetStatus(FText::Format(LOCTEXT("RelayLostRetrying", "{0} Reconnecting to the relay, guests already here stay connected..."), RelayHost->GetError()), EStatusKind::Warning);
+		}
 		RelayHost.Reset();
 		bRelayOpen = false;
+		RelayRetryAt = Now + RelayRetryInterval;
 		break;
 
 	case FCollabRelayHost::EState::Open:
 		if (!bRelayOpen)
 		{
 			bRelayOpen = true;
-			SetStatus(LOCTEXT("HostingRelay", "Session open over the internet. Copy the link and send it."), EStatusKind::Ok);
+			SetStatus(bRelayRecovering
+				? LOCTEXT("RelayBack", "Back on the relay: the same link works again.")
+				: LOCTEXT("HostingRelay", "Session open over the internet. Copy the link and send it."), EStatusKind::Ok);
+			bRelayRecovering = false;
 		}
 		break;
 
@@ -470,6 +559,23 @@ void FCollabSession::TickRelay(double Now)
 	{
 		AddGuestLink(MoveTemp(Connection), Now);
 	}
+}
+
+void FCollabSession::RetryRelay(double Now)
+{
+	if (Now > RelayRetryDeadline)
+	{
+		bRelayRecovering = false;
+		SetStatus(LOCTEXT("RelayGivenUp", "Couldn't get back to the relay. Guests already here stay connected, new ones can't join: host again for a new link."), EStatusKind::Warning);
+		return;
+	}
+	if (Now < RelayRetryAt)
+	{
+		return;
+	}
+	RelayRetryAt = Now + RelayRetryInterval;
+	FText Error;
+	RelayHost = FCollabRelayHost::Connect(HostAddress, static_cast<uint16>(HostPort), SessionCode, Error);
 }
 
 void FCollabSession::AddGuestLink(TUniquePtr<FCollabConnection> Connection, double Now)
@@ -551,6 +657,15 @@ void FCollabSession::HandleGuestMessage(int32 LinkIndex, const FString& Json)
 	{
 		ApplyEdit(*Message, GuestId);
 		SendToGuests(Message.ToSharedRef(), GuestId);
+	}
+	else if (Type == TEXT("ping"))
+	{
+		FVector Location;
+		if (CollabProtocol::ReadVector(*Message, TEXT("loc"), Location))
+		{
+			ShowPing(GuestId, Location, true);
+			SendToGuests(Message.ToSharedRef(), GuestId);
+		}
 	}
 	else if (Type == TEXT("resync_request") && bSyncEdits)
 	{
@@ -791,12 +906,52 @@ void FCollabSession::TickJoined(double Now)
 
 	if (!bAlive)
 	{
-		Leave(LOCTEXT("HostGone", "Disconnected: the connection to the host was closed."), EStatusKind::Error);
+		LoseHostConnection(LOCTEXT("HostGone", "The connection to the host was closed."));
 	}
 	else if (Now - HostLastHeard > PeerTimeout)
 	{
-		Leave(LOCTEXT("HostTimeout", "Disconnected: no news from the host for 6 s."), EStatusKind::Error);
+		LoseHostConnection(LOCTEXT("HostTimeout", "No news from the host for 6 s."));
 	}
+}
+
+void FCollabSession::LoseHostConnection(const FText& Reason)
+{
+	Leave(Reason, EStatusKind::Error);
+	if (LastInviteLink.IsEmpty())
+	{
+		return;
+	}
+	const double Now = FPlatformTime::Seconds();
+	bReconnecting = true;
+	ReconnectDeadline = Now + ReconnectWindow;
+	NextReconnectAttempt = Now + 1.0;
+	SetStatus(FText::Format(LOCTEXT("Reconnecting", "{0} Reconnecting..."), Reason), EStatusKind::Warning);
+}
+
+void FCollabSession::TickReconnect(double Now)
+{
+	if (Now > ReconnectDeadline)
+	{
+		bReconnecting = false;
+		SetStatus(LOCTEXT("ReconnectFailed", "Couldn't reconnect to the session. Paste the link again to rejoin."), EStatusKind::Error);
+		return;
+	}
+	if (Now < NextReconnectAttempt)
+	{
+		return;
+	}
+	NextReconnectAttempt = Now + ReconnectInterval;
+	if (StartJoin(LastInviteLink))
+	{
+		const int32 SecondsLeft = FMath::CeilToInt(ReconnectDeadline - Now);
+		SetStatus(FText::Format(LOCTEXT("ReconnectingLeft", "Connection lost. Reconnecting ({0} s left)..."), SecondsLeft), EStatusKind::Warning);
+	}
+}
+
+FString FCollabSession::GetHostName() const
+{
+	const FParticipant* HostParticipant = Participants.Find(0);
+	return HostParticipant ? HostParticipant->Name : FString();
 }
 
 bool FCollabSession::HandleHostMessages(const TArray<FString>& Messages)
@@ -866,6 +1021,14 @@ void FCollabSession::HandleHostMessage(const FString& Json)
 	{
 		ApplyEdit(*Message, From);
 	}
+	else if (Type == TEXT("ping") && Sender)
+	{
+		FVector Location;
+		if (CollabProtocol::ReadVector(*Message, TEXT("loc"), Location))
+		{
+			ShowPing(From, Location, true);
+		}
+	}
 	else if (Type == TEXT("fp"))
 	{
 		OnFingerprint(*Message);
@@ -881,7 +1044,20 @@ void FCollabSession::HandleHostMessage(const FString& Json)
 		MismatchStreak = 0;
 		int32 Count = 0;
 		Message->TryGetNumberField(TEXT("count"), Count);
-		SetStatus(FText::Format(LOCTEXT("Resynced", "Level resynchronized from the host ({0} changes)."), Num(Count)), EStatusKind::Ok);
+		const FText HostName = FText::FromString(GetHostName());
+		if (!bJoinResync)
+		{
+			SetStatus(FText::Format(LOCTEXT("Resynced", "Level resynchronized from the host ({0} changes)."), Num(Count)), EStatusKind::Ok);
+		}
+		else if (Count == 0)
+		{
+			SetStatus(FText::Format(LOCTEXT("Joined", "Connected to {0}'s session."), HostName), EStatusKind::Ok);
+		}
+		else
+		{
+			SetStatus(FText::Format(LOCTEXT("JoinedResynced", "Connected to {0}'s session. {1} actors updated to match the host's level."), HostName, Num(Count)), EStatusKind::Ok);
+		}
+		bJoinResync = false;
 	}
 	else if (Type == TEXT("bye") && From == 0)
 	{
@@ -920,9 +1096,15 @@ void FCollabSession::OnWelcome(const FJsonObject& Message)
 		LevelSync.LockSaving(GetEditorWorld());
 	}
 
-	const FParticipant* HostParticipant = Participants.Find(0);
-	const FString HostName = HostParticipant ? HostParticipant->Name : FString();
-	SetStatus(FText::Format(LOCTEXT("Joined", "Connected to {0}'s session."), FText::FromString(HostName)), EStatusKind::Ok);
+	bReconnecting = false;
+	SetStatus(FText::Format(LOCTEXT("Joined", "Connected to {0}'s session."), FText::FromString(GetHostName())), EStatusKind::Ok);
+
+	bWasOnHostLevel = IsOnHostLevel();
+	if (CanResync())
+	{
+		RequestResync();
+		bJoinResync = true;
+	}
 }
 
 void FCollabSession::ApplyRoster(const FJsonObject& Message)
@@ -1131,9 +1313,11 @@ void FCollabSession::SendLocalState(double Now)
 		GEditor->GetSelectedActors()->GetSelectedObjects<AActor>(SelectedActors);
 	}
 	SelectedActors.RemoveAll([World](const AActor* Actor) { return !FCollabLevelSync::IsSyncedActor(Actor, World); });
+	YieldHeldActors(SelectedActors, Now);
 
 	LevelSync.PollSelectedActors(SelectedActors);
 	const TArray<TSharedPtr<FJsonValue>> Ops = LevelSync.TakeOps();
+	RememberLocalEdits(Ops, Now);
 	if (!HasRecipients())
 	{
 		return;
@@ -1326,7 +1510,21 @@ void FCollabSession::ApplyEdit(const FJsonObject& Message, int32 AuthorId)
 
 	const FParticipant* Author = Participants.Find(AuthorId);
 	const FString AuthorName = Author ? Author->Name : TEXT("the host");
-	const FCollabLevelSync::FApplyResult Result = LevelSync.ApplyOps(*Ops, AuthorName);
+	TArray<TSharedPtr<FJsonValue>> OpsHere = *Ops;
+	if (Phase == EPhase::Hosting)
+	{
+		QueueEditsForClosedLevels(OpsHere, AuthorName);
+	}
+	ApplyOps(OpsHere, AuthorName, AuthorId);
+}
+
+void FCollabSession::ApplyOps(const TArray<TSharedPtr<FJsonValue>>& Ops, const FString& AuthorName, int32 AuthorId)
+{
+	if (Ops.IsEmpty())
+	{
+		return;
+	}
+	const FCollabLevelSync::FApplyResult Result = LevelSync.ApplyOps(Ops, AuthorName);
 
 	if (!Result.Unsynced.IsEmpty())
 	{
@@ -1337,13 +1535,90 @@ void FCollabSession::ApplyEdit(const FJsonObject& Message, int32 AuthorId)
 	{
 		UE_LOG(LogCollab, Log, TEXT("%d change(s) from %s didn't match anything here."), Result.Unresolved, *AuthorName);
 	}
+	HoldEditedActors(Result, AuthorId);
+	UpdateAllParticipantVisuals();
+}
+
+void FCollabSession::QueueEditsForClosedLevels(TArray<TSharedPtr<FJsonValue>>& Ops, const FString& AuthorName)
+{
+	const TSet<FString> OpenLevels = GetOpenLevelPackages(GetEditorWorld());
+	TMap<FString, TArray<TSharedPtr<FJsonValue>>> ForClosedLevels;
+	TArray<TSharedPtr<FJsonValue>> ForOpenLevels;
+	for (const TSharedPtr<FJsonValue>& Value : Ops)
+	{
+		const TSharedPtr<FJsonObject>* Op = nullptr;
+		const FString Package = Value.IsValid() && Value->TryGetObject(Op) ? GetOpPackage(**Op) : FString();
+		if (Package.IsEmpty() || OpenLevels.Contains(Package))
+		{
+			ForOpenLevels.Add(Value);
+		}
+		else
+		{
+			ForClosedLevels.FindOrAdd(Package).Add(Value);
+		}
+	}
+	Ops = MoveTemp(ForOpenLevels);
+
+	for (TPair<FString, TArray<TSharedPtr<FJsonValue>>>& Entry : ForClosedLevels)
+	{
+		TArray<FQueuedEdit>& Queue = QueuedEdits.FindOrAdd(Entry.Key);
+		if (Queue.IsEmpty() || Queue.Last().Author != AuthorName)
+		{
+			Queue.Add({ AuthorName, {} });
+		}
+		Queue.Last().Ops.Append(MoveTemp(Entry.Value));
+
+		int32 Total = 0;
+		for (const FQueuedEdit& Edit : Queue)
+		{
+			Total += Edit.Ops.Num();
+		}
+		while (Total > MaxQueuedOpsPerLevel && Queue.Num() > 1)
+		{
+			Total -= Queue[0].Ops.Num();
+			Queue.RemoveAt(0);
+		}
+	}
+}
+
+void FCollabSession::ApplyQueuedEdits()
+{
+	int32 Applied = 0;
+	TSet<FString> Authors;
+	for (const FString& Package : GetOpenLevelPackages(GetEditorWorld()))
+	{
+		TArray<FQueuedEdit> Queue;
+		if (!QueuedEdits.RemoveAndCopyValue(Package, Queue))
+		{
+			continue;
+		}
+		for (const FQueuedEdit& Edit : Queue)
+		{
+			ApplyOps(Edit.Ops, Edit.Author, INDEX_NONE);
+			Applied += Edit.Ops.Num();
+			Authors.Add(Edit.Author);
+		}
+	}
+	if (Applied > 0)
+	{
+		SetStatus(FText::Format(LOCTEXT("QueuedApplied", "Applied {0} changes {1} made on this level while you were elsewhere."), Num(Applied), FText::FromString(FString::Join(Authors, TEXT(", ")))), EStatusKind::Ok);
+	}
+}
+
+void FCollabSession::OnLocalLevelChanged()
+{
+	if (Phase == EPhase::Hosting)
+	{
+		ApplyQueuedEdits();
+	}
 	UpdateAllParticipantVisuals();
 }
 
 void FCollabSession::ApplyAvatar(FParticipant& Participant, const FJsonObject& Message)
 {
-	if (Participant.PlayMode == ECollabPlayMode::None)
+	if (Participant.PlayMode == ECollabPlayMode::None || !IsOnMyLevel(Participant))
 	{
+		Participant.Avatar.Reset();
 		return;
 	}
 	if (!Participant.Avatar)
@@ -1354,6 +1629,81 @@ void FCollabSession::ApplyAvatar(FParticipant& Participant, const FJsonObject& M
 	if (!Participant.Avatar->Apply(Message, World, Participant.Name, GetParticipantColor(Participant.Id), FPlatformTime::Seconds()))
 	{
 		UE_LOG(LogCollab, Verbose, TEXT("Ignored an invalid playtest pose from %s"), *Participant.Name);
+	}
+}
+
+void FCollabSession::HoldEditedActors(const FCollabLevelSync::FApplyResult& Result, int32 AuthorId)
+{
+	const double Until = FPlatformTime::Seconds() + EditHoldDuration;
+	for (const TWeakObjectPtr<AActor>& Actor : Result.EditedActors)
+	{
+		HeldActors.Add(Actor, { AuthorId, Until });
+	}
+}
+
+void FCollabSession::YieldHeldActors(TArray<AActor*>& SelectedActors, double Now)
+{
+	for (auto It = HeldActors.CreateIterator(); It; ++It)
+	{
+		if (!It->Key.IsValid() || It->Value.Until < Now)
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	for (int32 Index = SelectedActors.Num() - 1; Index >= 0; --Index)
+	{
+		AActor* Actor = SelectedActors[Index];
+		const FEditHold* Hold = HeldActors.Find(Actor);
+		const FParticipant* Holder = Hold ? Participants.Find(Hold->ParticipantId) : nullptr;
+		if (!Holder)
+		{
+			continue;
+		}
+		const double* LastLocalEdit = LocalEditTimes.Find(Actor);
+		const bool bWeAreEditingToo = LastLocalEdit && Now - *LastLocalEdit < EditHoldDuration;
+		if (bWeAreEditingToo && LocalId < Hold->ParticipantId)
+		{
+			continue;
+		}
+
+		GEditor->SelectActor(Actor, false, true);
+		SelectedActors.RemoveAt(Index);
+
+		FNotificationInfo Info(FText::Format(LOCTEXT("SomeoneEditing", "{0} is editing {1}. Try again when they're done."), FText::FromString(Holder->Name), FText::FromString(Actor->GetActorLabel())));
+		Info.ExpireDuration = 3.f;
+		FSlateNotificationManager::Get().AddNotification(Info);
+	}
+}
+
+void FCollabSession::RememberLocalEdits(const TArray<TSharedPtr<FJsonValue>>& Ops, double Now)
+{
+	for (auto It = LocalEditTimes.CreateIterator(); It; ++It)
+	{
+		if (!It->Key.IsValid() || Now - It->Value > EditHoldDuration)
+		{
+			It.RemoveCurrent();
+		}
+	}
+
+	for (const TSharedPtr<FJsonValue>& Value : Ops)
+	{
+		const TSharedPtr<FJsonObject>* Op = nullptr;
+		FString Path;
+		if (!Value->TryGetObject(Op) || !(*Op)->TryGetStringField(TEXT("path"), Path))
+		{
+			continue;
+		}
+		UObject* Object = FSoftObjectPath(Path).ResolveObject();
+		AActor* Actor = Cast<AActor>(Object);
+		if (!Actor && Object)
+		{
+			Actor = Object->GetTypedOuter<AActor>();
+		}
+		if (Actor)
+		{
+			LocalEditTimes.Add(Actor, Now);
+		}
 	}
 }
 

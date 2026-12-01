@@ -471,6 +471,13 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 		}
 
 		bApplied ? ++Result.Applied : ++Result.Unresolved;
+
+		FString Path;
+		AActor* Actor = nullptr;
+		if (bApplied && (Type == TEXT("move") || Type == TEXT("props")) && Op.TryGetStringField(TEXT("path"), Path) && ResolveSyncedObject(Path, &Actor))
+		{
+			Result.EditedActors.AddUnique(Actor);
+		}
 	}
 
 	Transaction.Reset();

@@ -16,4 +16,5 @@ namespace CollabViewport
 	void PlaceNameLabel(UTextRenderComponent* Label, const FVector& Anchor, float Lift, const FVector& ViewLocation);
 
 	void DestroyActor(AActor* Actor);
+	void FocusOn(const FVector& Location);
 }
