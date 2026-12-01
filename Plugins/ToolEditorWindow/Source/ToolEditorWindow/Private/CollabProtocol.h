@@ -45,14 +45,29 @@ namespace CollabProtocol
 	struct FInviteLink
 	{
 		bool bMessageBus = false;
-		FString Address;	// TCP only
-		uint16 Port = 0;	// TCP only
+		bool bRelay = false;	// Address:Port is a relay server, not the host
+		FString Address;	// TCP and relay: IPv4 or host name
+		uint16 Port = 0;	// TCP and relay
 		FString Code;
 	};
 
-	/** udcollab://192.168.1.12:7777/CODE or udcollab://bus/CODE */
+	/** udcollab://192.168.1.12:7777/CODE, udcollab://bus/CODE or udcollab://relay@51.83.79.157:7780/CODE */
 	bool ParseInviteLink(const FString& Text, FInviteLink& OutLink, FText& OutError);
 	FString MakeInviteLink(const FInviteLink& Link);
+
+	/**
+	 * Relay handshake (Relay/collab-relay.js). Every editor connects out to the relay and sends one of these
+	 * first; after it, the normal protocol runs unchanged through the relay.
+	 *   relay_host   host -> relay   { code, version }   control link; answered by relay_ok or reject
+	 *   relay_guest  relay -> host   { ticket }          a guest is waiting: open a link and accept it
+	 *   relay_accept host -> relay   { code, ticket }    on a new link, which the relay pipes to that guest
+	 *   relay_join   guest -> relay  { code }            unknown code: reject from the relay
+	 *   relay_ping   both            {}                  keeps the control link (and NATs) alive
+	 */
+	constexpr int32 RelayVersion = 1;
+
+	/** Parses "1.2.3.4:5678" or "host.example.com:5678". */
+	bool ParseEndpoint(const FString& Text, FString& OutAddress, uint16& OutPort);
 
 	/** Random code from the OS random source; no 0/O/1/I so it can be read out loud. */
 	FString GenerateSessionCode();

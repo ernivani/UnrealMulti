@@ -6,6 +6,18 @@
 #include "Engine/DeveloperSettings.h"
 #include "CollabSettings.generated.h"
 
+/** How the host is reached. */
+UENUM()
+enum class ECollabTransport : uint8
+{
+	/** Both editors connect out to a relay server: works across the internet, nothing to open or configure. */
+	Relay UMETA(DisplayName = "Internet (relay)"),
+	/** Guests connect straight to the host's TCP port: local network or VPN. */
+	Direct UMETA(DisplayName = "Local network (TCP)"),
+	/** Unreal's Message Bus (UdpMessaging): local network, no IP in the link. */
+	MessageBus UMETA(DisplayName = "Local network (Message Bus)"),
+};
+
 /** Per-user settings, in Editor Preferences > Plugins > Collab Presence. */
 UCLASS(config = EditorPerProjectUserSettings, meta = (DisplayName = "Collab Presence"))
 class UCollabSettings : public UDeveloperSettings
@@ -22,13 +34,17 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Session")
 	FString DisplayName;
 
-	/** TCP port used when hosting without the Message Bus. */
-	UPROPERTY(config, EditAnywhere, Category = "Session", meta = (ClampMin = 1024, ClampMax = 65535))
-	int32 DefaultPort = 7777;
-
-	/** Host over Unreal's Message Bus (LAN discovery, no IP in the link) instead of a TCP port. */
+	/** How guests reach the host when you host. Guests don't choose: the link says it. */
 	UPROPERTY(config, EditAnywhere, Category = "Session")
-	bool bUseMessageBus = false;
+	ECollabTransport Transport = ECollabTransport::Relay;
+
+	/** Relay server used to host over the internet, as name:port or IPv4:port. See Plugins/ToolEditorWindow/Relay. */
+	UPROPERTY(config, EditAnywhere, Category = "Session", meta = (EditCondition = "Transport == ECollabTransport::Relay"))
+	FString RelayServer = TEXT("collab.impin.fr:7780");
+
+	/** TCP port used when hosting on the local network. */
+	UPROPERTY(config, EditAnywhere, Category = "Session", meta = (ClampMin = 1024, ClampMax = 65535, EditCondition = "Transport == ECollabTransport::Direct"))
+	int32 DefaultPort = 7777;
 
 	/**
 	 * When hosting: keep the level identical for everyone (moves, edits, spawn, delete, undo).

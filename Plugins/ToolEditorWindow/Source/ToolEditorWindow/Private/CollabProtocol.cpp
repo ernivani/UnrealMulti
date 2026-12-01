@@ -17,6 +17,7 @@ namespace CollabProtocol
 	{
 		const TCHAR* LinkScheme = TEXT("udcollab://");
 		const TCHAR* BusHost = TEXT("bus");
+		const TCHAR* RelayPrefix = TEXT("relay@");
 		const TCHAR CodeAlphabet[] = TEXT("ABCDEFGHJKLMNPQRSTUVWXYZ23456789");
 
 		bool IsSane(double Value)
@@ -80,14 +81,50 @@ namespace CollabProtocol
 			return true;
 		}
 
-		FIPv4Endpoint Endpoint;
-		if (!FIPv4Endpoint::Parse(AddressPart, Endpoint) || Endpoint.Port == 0)
+		OutLink.bRelay = AddressPart.RemoveFromStart(RelayPrefix, ESearchCase::IgnoreCase);
+		if (!ParseEndpoint(AddressPart, OutLink.Address, OutLink.Port))
 		{
-			OutError = FText::Format(LOCTEXT("BadAddress", "Invalid address \"{0}\": expected an IPv4 address and port, like 192.168.1.12:7777."), FText::FromString(AddressPart));
+			OutError = FText::Format(LOCTEXT("BadAddress", "Invalid address \"{0}\": expected an address and port, like 192.168.1.12:7777."), FText::FromString(AddressPart));
 			return false;
 		}
-		OutLink.Address = Endpoint.Address.ToString();
-		OutLink.Port = Endpoint.Port;
+		return true;
+	}
+
+	bool ParseEndpoint(const FString& Text, FString& OutAddress, uint16& OutPort)
+	{
+		const FString Trimmed = Text.TrimStartAndEnd();
+		FIPv4Endpoint Endpoint;
+		if (FIPv4Endpoint::Parse(Trimmed, Endpoint))
+		{
+			OutAddress = Endpoint.Address.ToString();
+			OutPort = Endpoint.Port;
+			return OutPort != 0;
+		}
+
+		// host.name:port: letters, digits, '-' and '.', like DNS allows
+		FString Host;
+		FString PortText;
+		int32 Port = 0;
+		if (!Trimmed.Split(TEXT(":"), &Host, &PortText, ESearchCase::CaseSensitive, ESearchDir::FromEnd)
+			|| !PortText.IsNumeric() || !LexTryParseString(Port, *PortText) || Port <= 0 || Port > 65535
+			|| Host.IsEmpty() || Host.Len() > 253 || Host.StartsWith(TEXT(".")) || Host.StartsWith(TEXT("-")) || Host.Contains(TEXT("..")))
+		{
+			return false;
+		}
+		for (const TCHAR Char : Host)
+		{
+			if (!FChar::IsAlnum(Char) && Char != TEXT('-') && Char != TEXT('.'))
+			{
+				return false;
+			}
+		}
+		// All digits and dots but not a valid IPv4 (e.g. 999.1.1.1): a typo, not a name
+		if (Host.Replace(TEXT("."), TEXT("")).IsNumeric())
+		{
+			return false;
+		}
+		OutAddress = Host.ToLower();
+		OutPort = static_cast<uint16>(Port);
 		return true;
 	}
 
@@ -97,7 +134,7 @@ namespace CollabProtocol
 		{
 			return FString::Printf(TEXT("%s%s/%s"), LinkScheme, BusHost, *Link.Code);
 		}
-		return FString::Printf(TEXT("%s%s:%d/%s"), LinkScheme, *Link.Address, Link.Port, *Link.Code);
+		return FString::Printf(TEXT("%s%s%s:%d/%s"), LinkScheme, Link.bRelay ? RelayPrefix : TEXT(""), *Link.Address, Link.Port, *Link.Code);
 	}
 
 	FString GenerateSessionCode()

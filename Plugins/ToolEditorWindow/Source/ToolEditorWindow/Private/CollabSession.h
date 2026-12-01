@@ -11,6 +11,7 @@ class AActor;
 class ACameraActor;
 class FCollabBusHub;
 class FCollabConnection;
+class FCollabRelayHost;
 class FCollabTcpListener;
 class FJsonObject;
 class FJsonValue;
@@ -70,6 +71,7 @@ public:
 	EStatusKind GetStatusKind() const { return StatusKind; }
 	FString GetInviteLink() const;
 	bool IsUsingMessageBus() const { return bMessageBus; }
+	bool IsUsingRelay() const { return bRelay; }
 
 	TArray<FCollabParticipantInfo> GetParticipants() const;
 	/** Changes whenever someone joins or leaves, so the panel knows when to rebuild its list. */
@@ -193,6 +195,8 @@ private:
 	FString LocalName;
 	FString SessionCode;
 	bool bMessageBus = false;
+	/** Host or guest going through a relay server; HostIp/HostPort are then the relay's. */
+	bool bRelay = false;
 	bool bSyncEdits = true;
 	FString HostIp;
 	int32 HostPort = 0;
@@ -200,6 +204,9 @@ private:
 
 	// Host
 	TUniquePtr<FCollabTcpListener> Listener;
+	TUniquePtr<FCollabRelayHost> RelayHost;
+	/** The relay registered our code: the link can be shared. */
+	bool bRelayOpen = false;
 	TArray<FGuestLink> Guests;
 	int32 NextGuestId = 1;
 

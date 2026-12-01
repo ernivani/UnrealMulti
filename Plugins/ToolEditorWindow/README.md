@@ -6,7 +6,7 @@ Plugin Unreal Editor (C++) : jusqu'à 8 level designers rejoignent la même sess
 
 Pour travailler à plusieurs sur un niveau, Unreal propose **Multi-User Editing**. Il est puissant, mais il demande un serveur dédié et une configuration réseau : 20 minutes de mise en place, souvent ratée. Sinon, on se rabat sur Discord avec des captures d'écran et « le truc là, près du mur ».
 
-Collab Presence : **un bouton, un lien, connecté**. Pas de serveur à lancer.
+Collab Presence : **un bouton, un lien, connecté**, même par internet. Rien à ouvrir ni à configurer chez personne.
 
 ## Installation
 
@@ -27,8 +27,13 @@ Menu **Window → Collab Presence** (ou le bouton de la barre d'outils).
 Options de l'hôte, enregistrées dans *Editor Preferences → Plugins → Collab Presence* :
 
 - **Synchronize level edits** (activé par défaut). Le niveau reste identique pour tout le monde. Désactivé, c'est le mode **présence seule** : caméras et sélections uniquement, le niveau de personne n'est touché.
-- **Use Unreal's Message Bus**. Le lien devient `udcollab://bus/CODE`, sans IP : les éditeurs du réseau local se trouvent tout seuls. Sinon, c'est du TCP direct : `udcollab://192.168.1.12:7777/CODE`.
-- **Port**, et ton **nom** (par défaut, ton nom d'utilisateur système).
+- **Connexion** (sélecteur au-dessus de *Host a session*) :
+  - **Internet** (par défaut) : les deux éditeurs se connectent à un relais (`udcollab://relay@collab.impin.fr:7780/CODE`). Marche de partout, derrière n'importe quelle box ou pare-feu. Adresse du relais : *Relay Server* dans les préférences.
+  - **LAN** : TCP direct vers l'hôte, `udcollab://192.168.1.12:7777/CODE` (réseau local ou VPN), avec le **Port** choisi.
+  - **Message Bus** : `udcollab://bus/CODE`, sans IP, les éditeurs du réseau local se trouvent tout seuls.
+- Ton **nom** (par défaut, ton nom d'utilisateur système).
+
+L'invité n'a rien à choisir : le lien dit comment se connecter.
 
 ### Dans la session
 
@@ -53,6 +58,7 @@ Options de l'hôte, enregistrées dans *Editor Preferences → Plugins → Colla
 - **Modifications** : chaque transaction de l'éditeur devient une opération (`move`, `props`, `spawn`, `delete`).
   - Les propriétés circulent sous forme de texte exporté.
   - Les acteurs créés circulent au format copier-coller (T3D), et gardent le même nom, donc le même chemin, partout.
+- **Relais** (`Relay/collab-relay.js`, Node sans dépendance) : l'hôte garde une connexion de contrôle vers le relais, qui lui annonce chaque invité ; l'hôte ouvre alors une nouvelle connexion sortante que le relais branche sur celle de l'invité. Personne n'écoute de port, donc NAT et pare-feu ne gênent pas. Le relais ne lit pas le trafic, il copie les octets ; le protocole de session passe tel quel. Si le relais tombe en cours de session, les invités déjà connectés restent.
 - **Transports** :
   - **TCP** : sockets non bloquants lus à chaque frame, sans thread, avec fermeture propre pour que le dernier message arrive.
   - **Message Bus** : `UdpMessaging`, messages fiables.
@@ -64,16 +70,27 @@ Options de l'hôte, enregistrées dans *Editor Preferences → Plugins → Colla
 
 ## Tests
 
-10 tests d'automatisation Unreal (`Collab.*`) : protocole, session TCP en boucle locale (connexion, 3 participants, mauvais code, mauvaise version) et synchronisation du niveau (capture des transactions et du Ctrl+Z, création, suppression, propriétés, refus hors périmètre, empreinte).
+11 tests d’automatisation Unreal (`Collab.*`) : protocole, session TCP en boucle locale (connexion, 3 participants, mauvais code, mauvaise version) et synchronisation du niveau (capture des transactions et du Ctrl+Z, création, suppression, propriétés, refus hors périmètre, empreinte).
 
 ```
 Scripts/run-tests.sh  <UnrealEngine> <Projet.uproject>          # Linux
 Scripts\run-tests.bat <UnrealEngine> <Projet.uproject>          # Windows
-Scripts/run-e2e.sh    <UnrealEngine> <Projet.uproject> [--bus]  # 2 éditeurs, de bout en bout
+Scripts/run-e2e.sh    <UnrealEngine> <Projet.uproject> [--bus | --relay [IP:port]]  # 2 éditeurs, de bout en bout
+node Relay/test-relay.js                                         # le relais seul
 Scripts/run-visual.sh <UnrealEngine> <Projet.uproject>          # captures du rendu (GPU)
 ```
 
-Le test de bout en bout lance un hôte et un invité dans deux processus séparés : divergence et resynchronisation, sauvegarde refusée chez l'invité, création, déplacements dans les deux sens, suppression. Il passe en TCP et par le Message Bus.
+Le test de bout en bout lance un hôte et un invité dans deux processus séparés : divergence et resynchronisation, sauvegarde refusée chez l'invité, création, déplacements dans les deux sens, suppression. Il passe en TCP, par le Message Bus et par le relais (local, ou le vrai serveur avec `--relay collab.impin.fr:7780`). `run-tests.sh` lance un relais local pour `Collab.Session.Relay` si `node` est installé.
+
+### Relais : installation sur un serveur
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin collabrelay
+sudo install -D -m 644 Relay/collab-relay.js /opt/collab-relay/collab-relay.js
+sudo install -m 644 Relay/collab-relay.service /etc/systemd/system/
+sudo systemctl enable --now collab-relay && sudo ufw allow 7780/tcp
+journalctl -u collab-relay -f      # sessions ouvertes, invités connectés
+```
 
 On peut aussi les lancer depuis l'éditeur : *Tools → Session Frontend → Automation*, filtre « Collab ».
 Tests manuels à deux machines : [TESTS.md](TESTS.md).
@@ -81,7 +98,8 @@ Tests manuels à deux machines : [TESTS.md](TESTS.md).
 ## Limites connues
 
 - **Windows** : pas encore compilé ni testé. Au premier « Host a session » en TCP, Windows demande d'autoriser l'éditeur dans le pare-feu.
-- **Réseau local uniquement** (pas de traversée de NAT). Par internet, passer par un VPN avec le mode TCP. Tailscale ou WireGuard **chiffrent** le trafic, ce que le plugin lui-même ne fait pas. Le Message Bus a besoin du multicast, que Tailscale ne transmet pas.
+- **Pas de chiffrement.** Par le relais, le trafic (caméras, modifications du niveau) traverse internet en clair ; seul qui connaît le code de session peut rejoindre. Pour un projet sensible : mode LAN derrière un VPN (Tailscale, WireGuard), qui chiffre. Le Message Bus a besoin du multicast, que Tailscale ne transmet pas.
+- **Relais** : jusqu'à 500 sessions, 7 invités par session. Le nom (`collab.impin.fr`) doit pointer directement sur le serveur : chez Cloudflare, enregistrement **DNS only** (nuage gris), le proxy ne laisse pas passer le port 7780.
 - **Confiance** : un participant invité peut modifier tous les acteurs du niveau (c'est le but). N'invitez que vos collaborateurs.
 - **Modifications trop lourdes** (landscape sculpté, gros BSP, peinture de foliage) : elles ne sont pas envoyées. Les autres voient un avertissement et peuvent se resynchroniser ou recharger le niveau après la session.
 - **L'empreinte** compare l'existence, la classe et la position de chaque acteur, pas toutes ses propriétés. Un écart portant seulement sur une propriété n'est donc pas détecté.

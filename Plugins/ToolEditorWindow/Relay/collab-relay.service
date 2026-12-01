@@ -1,0 +1,29 @@
+[Unit]
+Description=Collab Presence relay (Unreal editor collaboration)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=collabrelay
+Group=collabrelay
+ExecStart=/usr/bin/node /opt/collab-relay/collab-relay.js --port 7780
+Restart=always
+RestartSec=2
+
+# Hardening: it only needs to accept TCP connections
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryMax=256M
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

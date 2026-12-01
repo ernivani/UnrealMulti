@@ -32,6 +32,8 @@ namespace
 	constexpr double HeartbeatInterval = 1.0;
 	constexpr double PeerTimeout = 6.0;
 	constexpr double HandshakeTimeout = 5.0;
+	/** Through a relay the hello makes a longer trip: guest -> relay -> host's control link -> new link -> host. */
+	constexpr double RelayHandshakeTimeout = 12.0;
 	constexpr double BusDiscoveryTimeout = 8.0;
 	constexpr double BusHelloInterval = 1.0;
 	constexpr double FingerprintInterval = 3.0;
@@ -148,7 +150,8 @@ bool FCollabSession::Host()
 
 	const UCollabSettings* Settings = GetDefault<UCollabSettings>();
 	LocalName = Settings->GetEffectiveName();
-	bMessageBus = Settings->bUseMessageBus;
+	bMessageBus = Settings->Transport == ECollabTransport::MessageBus;
+	bRelay = Settings->Transport == ECollabTransport::Relay;
 	bSyncEdits = Settings->bSyncLevelEdits;
 	SessionCode = CollabProtocol::GenerateSessionCode();
 
@@ -161,6 +164,25 @@ bool FCollabSession::Host()
 			SetStatus(Error, EStatusKind::Error);
 			return false;
 		}
+	}
+	else if (bRelay)
+	{
+		FString RelayAddress;
+		uint16 RelayPort = 0;
+		if (!CollabProtocol::ParseEndpoint(Settings->RelayServer, RelayAddress, RelayPort))
+		{
+			SetStatus(FText::Format(LOCTEXT("BadRelay", "Invalid relay server \"{0}\" in Editor Preferences > Plugins > Collab Presence: expected name:port or IPv4:port."), FText::FromString(Settings->RelayServer)), EStatusKind::Error);
+			return false;
+		}
+		RelayHost = FCollabRelayHost::Connect(RelayAddress, RelayPort, SessionCode, Error);
+		if (!RelayHost)
+		{
+			SetStatus(Error, EStatusKind::Error);
+			return false;
+		}
+		HostIp = RelayAddress;
+		HostPort = RelayPort;
+		bRelayOpen = false;
 	}
 	else
 	{
@@ -181,8 +203,8 @@ bool FCollabSession::Host()
 	ResetLocalSendState();
 	LevelSync.SetCapturing(bSyncEdits);
 	++RosterVersion;
-	SetStatus(bMessageBus
-		? LOCTEXT("HostingBus", "Session open on the Message Bus. Waiting for guests on the local network...")
+	SetStatus(bMessageBus ? LOCTEXT("HostingBus", "Session open on the Message Bus. Waiting for guests on the local network...")
+		: bRelay ? LOCTEXT("RelayConnecting", "Connecting to the relay...")
 		: LOCTEXT("HostingTcp", "Session open. Waiting for guests..."), EStatusKind::Info);
 	return true;
 }
@@ -202,6 +224,7 @@ bool FCollabSession::Join(const FString& InviteLink)
 	LocalName = GetDefault<UCollabSettings>()->GetEffectiveName();
 	SessionCode = Link.Code;
 	bMessageBus = Link.bMessageBus;
+	bRelay = Link.bRelay;
 
 	if (bMessageBus)
 	{
@@ -215,15 +238,21 @@ bool FCollabSession::Join(const FString& InviteLink)
 	}
 	else
 	{
-		FIPv4Address Address;
-		FIPv4Address::Parse(Link.Address, Address);
-		HostLink = FCollabTcpConnection::ConnectTo(FIPv4Endpoint(Address, Link.Port), Error);
+		HostLink = FCollabTcpConnection::ConnectTo(Link.Address, Link.Port, Error);
 		if (!HostLink)
 		{
 			SetStatus(Error, EStatusKind::Error);
 			return false;
 		}
-		SetStatus(FText::Format(LOCTEXT("Connecting", "Connecting to {0}..."), FText::FromString(HostLink->Describe())), EStatusKind::Info);
+		if (bRelay)
+		{
+			// Goes out before the hello, on the same link: the relay reads it, then pipes the rest to the host
+			const TSharedRef<FJsonObject> RelayJoin = CollabProtocol::MakeMessage(TEXT("relay_join"));
+			RelayJoin->SetStringField(TEXT("code"), SessionCode);
+			HostLink->Send(CollabProtocol::ToJsonString(RelayJoin));
+		}
+		SetStatus(FText::Format(bRelay ? LOCTEXT("ConnectingRelay", "Connecting through the relay {0}...") : LOCTEXT("Connecting", "Connecting to {0}..."),
+			FText::FromString(HostLink->Describe())), EStatusKind::Info);
 	}
 
 	Phase = EPhase::Joining;
@@ -266,6 +295,8 @@ void FCollabSession::EnterIdle()
 	Guests.Reset();
 	Retire(MoveTemp(HostLink));
 	Listener.Reset();
+	RelayHost.Reset();
+	bRelayOpen = false;
 	BusHub.Reset();
 
 	for (TPair<int32, FParticipant>& Entry : Participants)
@@ -290,12 +321,13 @@ void FCollabSession::EnterIdle()
 
 FString FCollabSession::GetInviteLink() const
 {
-	if (Phase != EPhase::Hosting)
+	if (Phase != EPhase::Hosting || (bRelay && !bRelayOpen))
 	{
 		return FString();
 	}
 	CollabProtocol::FInviteLink Link;
 	Link.bMessageBus = bMessageBus;
+	Link.bRelay = bRelay;
 	Link.Address = HostIp;
 	Link.Port = static_cast<uint16>(HostPort);
 	Link.Code = SessionCode;
@@ -339,6 +371,34 @@ void FCollabSession::TickHost(double Now)
 		while (TUniquePtr<FCollabConnection> Connection = Listener->Accept())
 		{
 			UE_LOG(LogCollab, Log, TEXT("Incoming connection from %s"), *Connection->Describe());
+			FGuestLink& Link = Guests.AddDefaulted_GetRef();
+			Link.Connection = MoveTemp(Connection);
+			Link.OpenedAt = Link.LastHeard = Now;
+		}
+	}
+	if (RelayHost)
+	{
+		TArray<TUniquePtr<FCollabConnection>> Arrivals;
+		const FCollabRelayHost::EState RelayState = RelayHost->Update(Now, Arrivals);
+		if (RelayState == FCollabRelayHost::EState::Failed)
+		{
+			if (!bRelayOpen || Guests.IsEmpty())
+			{
+				Leave(RelayHost->GetError(), EStatusKind::Error);
+				return;
+			}
+			// Guests already in have their own links through the relay and keep working; only new ones can't join
+			SetStatus(FText::Format(LOCTEXT("RelayLostKeep", "{0} Guests already here stay connected, new ones can't join: host again to get a new link."), RelayHost->GetError()), EStatusKind::Warning);
+			RelayHost.Reset();
+			bRelayOpen = false;
+		}
+		if (RelayState == FCollabRelayHost::EState::Open && !bRelayOpen)
+		{
+			bRelayOpen = true;
+			SetStatus(LOCTEXT("HostingRelay", "Session open over the internet. Copy the link and send it."), EStatusKind::Ok);
+		}
+		for (TUniquePtr<FCollabConnection>& Connection : Arrivals)
+		{
 			FGuestLink& Link = Guests.AddDefaulted_GetRef();
 			Link.Connection = MoveTemp(Connection);
 			Link.OpenedAt = Link.LastHeard = Now;
@@ -410,11 +470,12 @@ void FCollabSession::TickHost(double Now)
 
 void FCollabSession::TickJoining(double Now)
 {
-	const double Timeout = bMessageBus ? BusDiscoveryTimeout : HandshakeTimeout;
+	const double Timeout = bMessageBus ? BusDiscoveryTimeout : bRelay ? RelayHandshakeTimeout : HandshakeTimeout;
 	if (Now - PhaseStartTime > Timeout)
 	{
 		Leave(bMessageBus
 			? FText::Format(LOCTEXT("BusNotFound", "No session {0} found on the local network (wrong code, session closed, or another network?)."), FText::FromString(SessionCode))
+			: bRelay ? LOCTEXT("RelayJoinTimeout", "The host didn't answer through the relay (session closed, or the host lost its connection?).")
 			: LOCTEXT("ConnectTimeout", "The host didn't answer within 5 s (wrong address, session closed or firewall?)."),
 			EStatusKind::Error);
 		return;
@@ -479,7 +540,9 @@ void FCollabSession::TickJoining(double Now)
 
 	if (!bAlive)
 	{
-		Leave(FText::Format(LOCTEXT("Refused", "Could not reach {0}: connection refused (session closed, wrong port or firewall?)."), FText::FromString(HostLink->Describe())), EStatusKind::Error);
+		Leave(FText::Format(bRelay
+			? LOCTEXT("RelayRefusedConnect", "Could not reach the relay {0} (server down, or no internet?).")
+			: LOCTEXT("Refused", "Could not reach {0}: connection refused (session closed, wrong port or firewall?)."), FText::FromString(HostLink->Describe())), EStatusKind::Error);
 		return;
 	}
 
@@ -864,7 +927,10 @@ void FCollabSession::HandleHostMessage(const FString& Json)
 	{
 		FString Reason;
 		Message->TryGetStringField(TEXT("reason"), Reason);
-		Leave(FText::Format(LOCTEXT("Rejected", "Refused by the host: {0}."), FText::FromString(Reason)), EStatusKind::Error);
+		FString Source;
+		Message->TryGetStringField(TEXT("source"), Source);
+		Leave(FText::Format(Source == TEXT("relay") ? LOCTEXT("RejectedByRelay", "The relay says: {0}.") : LOCTEXT("Rejected", "Refused by the host: {0}."),
+			FText::FromString(Reason)), EStatusKind::Error);
 		return;
 	}
 

@@ -10,6 +10,7 @@
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Input/SCheckBox.h"
+#include "Widgets/Input/SSegmentedControl.h"
 #include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Layout/SBox.h"
@@ -108,10 +109,19 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 			.AutoHeight()
 			.Padding(0.f, 0.f, 0.f, Gap)
 			[
-				MakeCheckBox(
-					LOCTEXT("UseBus", "Use Unreal's Message Bus"),
-					LOCTEXT("UseBusTooltip", "Goes through Unreal's internal Message Bus (UdpMessaging) instead of a TCP port.\nEditors on the local network find each other: the link has no IP address."),
-					[]() { return Settings()->bUseMessageBus; }, [](bool b) { Settings()->bUseMessageBus = b; }, IdleOnly)
+				SNew(SSegmentedControl<ECollabTransport>)
+				.Value_Lambda([]() { return Settings()->Transport; })
+				.OnValueChanged_Lambda([](ECollabTransport Transport) { Settings()->Transport = Transport; SaveSettings(); })
+				.IsEnabled(IdleOnly)
+				+ SSegmentedControl<ECollabTransport>::Slot(ECollabTransport::Relay)
+				.Text(LOCTEXT("TransportRelay", "Internet"))
+				.ToolTip(LOCTEXT("TransportRelayTooltip", "Works from anywhere: both editors connect out to the relay server, nothing to open or configure.\nThe relay only passes the traffic along. Server: Editor Preferences > Plugins > Collab Presence."))
+				+ SSegmentedControl<ECollabTransport>::Slot(ECollabTransport::Direct)
+				.Text(LOCTEXT("TransportDirect", "LAN"))
+				.ToolTip(LOCTEXT("TransportDirectTooltip", "Guests connect straight to your TCP port: same local network, or a VPN."))
+				+ SSegmentedControl<ECollabTransport>::Slot(ECollabTransport::MessageBus)
+				.Text(LOCTEXT("TransportBus", "Message Bus"))
+				.ToolTip(LOCTEXT("TransportBusTooltip", "Unreal's internal Message Bus (UdpMessaging): editors on the local network find each other, the link has no IP address."))
 			]
 			+ SVerticalBox::Slot()
 			.AutoHeight()
@@ -122,7 +132,9 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 				.VAlign(VAlign_Center)
 				.Padding(0.f, 0.f, Edge, 0.f)
 				[
-					SNew(STextBlock).Text(LOCTEXT("PortLabel", "Port"))
+					SNew(STextBlock)
+					.Text(LOCTEXT("PortLabel", "Port"))
+					.Visibility_Lambda([]() { return Settings()->Transport == ECollabTransport::Direct ? EVisibility::Visible : EVisibility::Collapsed; })
 				]
 				+ SHorizontalBox::Slot()
 				.AutoWidth()
@@ -130,6 +142,7 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 				[
 					SNew(SBox)
 					.WidthOverride(80.f)
+					.Visibility_Lambda([]() { return Settings()->Transport == ECollabTransport::Direct ? EVisibility::Visible : EVisibility::Collapsed; })
 					[
 						SNew(SSpinBox<int32>)
 						.MinValue(1024)
@@ -137,7 +150,7 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 						.Delta(1)
 						.Value_Lambda([]() { return Settings()->DefaultPort; })
 						.OnValueCommitted_Lambda([](int32 Port, ETextCommit::Type) { Settings()->DefaultPort = Port; SaveSettings(); })
-						.IsEnabled_Lambda([this]() { return IsIdle() && !Settings()->bUseMessageBus; })
+						.IsEnabled(IdleOnly)
 					]
 				]
 				+ SHorizontalBox::Slot()
@@ -183,7 +196,7 @@ void SCollabPanel::Construct(const FArguments& InArgs, const TSharedRef<FCollabS
 				.Padding(0.f, 0.f, Edge, 0.f)
 				[
 					SAssignNew(LinkBox, SEditableTextBox)
-					.HintText(LOCTEXT("LinkHint", "udcollab://192.168.1.12:7777/CODE or udcollab://bus/CODE"))
+					.HintText(LOCTEXT("LinkHint", "Paste the invite link (udcollab://...)"))
 					.IsEnabled(IdleOnly)
 				]
 				+ SHorizontalBox::Slot()

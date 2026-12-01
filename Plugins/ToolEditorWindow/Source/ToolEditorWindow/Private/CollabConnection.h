@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "IMessageContext.h"
+#include "IPAddress.h"
 
 class FMessageEndpoint;
 class FSocket;
@@ -45,17 +46,32 @@ public:
 
 	/** Starts a non-blocking connect. Null (and OutError) if the socket can't even be created. */
 	static TUniquePtr<FCollabTcpConnection> ConnectTo(const FIPv4Endpoint& Endpoint, FText& OutError);
+	/** Same, from an IPv4 address or a host name; a name is resolved in the background, the editor never waits on DNS. */
+	static TUniquePtr<FCollabTcpConnection> ConnectTo(const FString& Host, uint16 Port, FText& OutError);
 
 	virtual void Send(const FString& Json) override;
 	virtual bool Update(TArray<FString>& OutMessages) override;
-	virtual bool IsReady() const override { return !bConnecting; }
+	virtual bool IsReady() const override { return !bConnecting && !Resolve.IsValid(); }
 	virtual void BeginClose() override { bClosing = true; }
 	virtual FString Describe() const override { return Description; }
 
 private:
+	/** Filled by the DNS callback (any thread), read on the game thread. */
+	struct FResolveState
+	{
+		FCriticalSection Lock;
+		bool bDone = false;
+		TSharedPtr<FInternetAddr> Address;
+	};
+
+	explicit FCollabTcpConnection(FString InDescription) : Description(MoveTemp(InDescription)) {}
+	/** While resolving: once the name is known, starts the connect. False if the name doesn't resolve. */
+	bool UpdateResolve();
 	bool Flush();
 	bool Receive(TArray<FString>& OutMessages);
 
+	TSharedPtr<FResolveState, ESPMode::ThreadSafe> Resolve;
+	uint16 ResolvePort = 0;
 	FSocket* Socket = nullptr;
 	bool bConnecting = false;
 	bool bClosing = false;
@@ -78,6 +94,39 @@ public:
 private:
 	explicit FCollabTcpListener(FSocket* InSocket) : Socket(InSocket) {}
 	FSocket* Socket = nullptr;
+};
+
+/**
+ * Host side over a relay (Relay/collab-relay.js): a control link to the relay, which announces each guest;
+ * for each one we open a new outbound link that the relay pipes to that guest. Nothing listens locally,
+ * so NAT and firewalls don't matter. Guest links come out as ordinary connections.
+ */
+class FCollabRelayHost
+{
+public:
+	enum class EState : uint8 { Registering, Open, Failed };
+
+	/** Starts connecting; null (and OutError) if the socket can't even be created. */
+	static TUniquePtr<FCollabRelayHost> Connect(const FString& Address, uint16 Port, const FString& SessionCode, FText& OutError);
+
+	/** Pumps the control link and appends new guest links. Once Failed, GetError() says why. */
+	EState Update(double Now, TArray<TUniquePtr<FCollabConnection>>& OutNewGuests);
+
+	FText GetError() const { return Error; }
+
+private:
+	FCollabRelayHost() = default;
+	void Fail(const FText& InError);
+
+	TUniquePtr<FCollabTcpConnection> Control;
+	FString Address;
+	uint16 Port = 0;
+	FString Code;
+	EState State = EState::Registering;
+	FText Error;
+	double OpenedAt = 0.0;
+	double LastHeard = 0.0;
+	double LastPing = 0.0;
 };
 
 /**

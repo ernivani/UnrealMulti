@@ -4,6 +4,7 @@
 
 #include "CollabBusMessage.h"
 #include "CollabProtocol.h"
+#include "Dom/JsonObject.h"
 #include "Common/TcpSocketBuilder.h"
 #include "Interfaces/IPv4/IPv4Endpoint.h"
 #include "MessageEndpoint.h"
@@ -31,6 +32,10 @@ namespace
 			Socket = nullptr;
 		}
 	}
+
+	constexpr double RelayRegisterTimeout = 8.0;
+	constexpr double RelayPingInterval = 10.0;
+	constexpr double RelayTimeout = 35.0;
 
 	/** Above this much unsent data the peer isn't reading anymore: drop it instead of growing forever. */
 	constexpr int32 MaxPendingOutput = 32 * 1024 * 1024;
@@ -77,6 +82,66 @@ TUniquePtr<FCollabTcpConnection> FCollabTcpConnection::ConnectTo(const FIPv4Endp
 	return MakeUnique<FCollabTcpConnection>(Socket, true, Endpoint.ToString());
 }
 
+TUniquePtr<FCollabTcpConnection> FCollabTcpConnection::ConnectTo(const FString& Host, uint16 Port, FText& OutError)
+{
+	FIPv4Address Ip;
+	if (FIPv4Address::Parse(Host, Ip))
+	{
+		return ConnectTo(FIPv4Endpoint(Ip, Port), OutError);
+	}
+
+	TUniquePtr<FCollabTcpConnection> Connection(new FCollabTcpConnection(FString::Printf(TEXT("%s:%d"), *Host, Port)));
+	Connection->Resolve = MakeShared<FResolveState, ESPMode::ThreadSafe>();
+	Connection->ResolvePort = Port;
+	// The callback holds the state, not the connection: it may finish after the connection is gone
+	GetSocketSubsystem()->GetAddressInfoAsync([State = Connection->Resolve](FAddressInfoResult Result)
+	{
+		FScopeLock Guard(&State->Lock);
+		State->bDone = true;
+		if (Result.ReturnCode == SE_NO_ERROR && Result.Results.Num() > 0)
+		{
+			State->Address = Result.Results[0].Address;
+		}
+	}, *Host, nullptr, EAddressInfoFlags::Default, FNetworkProtocolTypes::IPv4, ESocketType::SOCKTYPE_Streaming);
+	return Connection;
+}
+
+bool FCollabTcpConnection::UpdateResolve()
+{
+	TSharedPtr<FInternetAddr> Address;
+	{
+		FScopeLock Guard(&Resolve->Lock);
+		if (!Resolve->bDone)
+		{
+			return true;
+		}
+		Address = Resolve->Address;
+	}
+	Resolve.Reset();
+
+	if (!Address.IsValid())
+	{
+		UE_LOG(LogCollabNet, Warning, TEXT("Could not resolve %s (no such name, or no DNS?)."), *Description);
+		return false;
+	}
+
+	Socket = GetSocketSubsystem()->CreateSocket(NAME_Stream, TEXT("CollabClient"), FNetworkProtocolTypes::IPv4);
+	if (!Socket)
+	{
+		return false;
+	}
+	Socket->SetNonBlocking(true);
+	Socket->SetNoDelay(true);
+	Address->SetPort(ResolvePort);
+	UE_LOG(LogCollabNet, Log, TEXT("%s is %s"), *Description, *Address->ToString(true));
+	if (!Socket->Connect(*Address))
+	{
+		return false;
+	}
+	bConnecting = true;
+	return true;
+}
+
 void FCollabTcpConnection::Send(const FString& Json)
 {
 	CollabProtocol::AppendFrame(OutBuffer, Json);
@@ -84,6 +149,11 @@ void FCollabTcpConnection::Send(const FString& Json)
 
 bool FCollabTcpConnection::Update(TArray<FString>& OutMessages)
 {
+	if (Resolve.IsValid() && (!UpdateResolve() || Resolve.IsValid()))
+	{
+		// Failed, or still resolving (messages queue up meanwhile)
+		return Resolve.IsValid();
+	}
 	if (!Socket)
 	{
 		return false;
@@ -230,6 +300,114 @@ TUniquePtr<FCollabConnection> FCollabTcpListener::Accept()
 	TSharedRef<FInternetAddr> PeerAddress = GetSocketSubsystem()->CreateInternetAddr();
 	Client->GetPeerAddress(*PeerAddress);
 	return MakeUnique<FCollabTcpConnection>(Client, false, PeerAddress->ToString(true));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Relay
+
+TUniquePtr<FCollabRelayHost> FCollabRelayHost::Connect(const FString& Address, uint16 Port, const FString& SessionCode, FText& OutError)
+{
+	TUniquePtr<FCollabTcpConnection> Control = FCollabTcpConnection::ConnectTo(Address, Port, OutError);
+	if (!Control)
+	{
+		return nullptr;
+	}
+
+	const TSharedRef<FJsonObject> Register = CollabProtocol::MakeMessage(TEXT("relay_host"));
+	Register->SetStringField(TEXT("code"), SessionCode);
+	Register->SetNumberField(TEXT("version"), CollabProtocol::RelayVersion);
+	Control->Send(CollabProtocol::ToJsonString(Register));
+
+	TUniquePtr<FCollabRelayHost> Relay(new FCollabRelayHost());
+	Relay->Control = MoveTemp(Control);
+	Relay->Address = Address;
+	Relay->Port = Port;
+	Relay->Code = SessionCode;
+	Relay->OpenedAt = Relay->LastHeard = Relay->LastPing = FPlatformTime::Seconds();
+	return Relay;
+}
+
+void FCollabRelayHost::Fail(const FText& InError)
+{
+	State = EState::Failed;
+	Error = InError;
+	Control.Reset();
+}
+
+FCollabRelayHost::EState FCollabRelayHost::Update(double Now, TArray<TUniquePtr<FCollabConnection>>& OutNewGuests)
+{
+	if (State == EState::Failed)
+	{
+		return State;
+	}
+
+	const FString RelayName = FString::Printf(TEXT("%s:%d"), *Address, Port);
+	TArray<FString> Messages;
+	const bool bAlive = Control->Update(Messages);
+	if (!Messages.IsEmpty())
+	{
+		LastHeard = Now;
+	}
+
+	for (const FString& Json : Messages)
+	{
+		FString Type;
+		const TSharedPtr<FJsonObject> Message = CollabProtocol::ParseMessage(Json, Type);
+		if (!Message)
+		{
+			continue;
+		}
+		if (Type == TEXT("relay_ok"))
+		{
+			State = EState::Open;
+		}
+		else if (Type == TEXT("reject"))
+		{
+			FString Reason;
+			Message->TryGetStringField(TEXT("reason"), Reason);
+			Fail(FText::Format(LOCTEXT("RelayRefused", "The relay refused the session: {0}."), FText::FromString(Reason)));
+			return State;
+		}
+		else if (Type == TEXT("relay_guest") && State == EState::Open)
+		{
+			FString Ticket;
+			Message->TryGetStringField(TEXT("ticket"), Ticket);
+			FText ConnectError;
+			TUniquePtr<FCollabTcpConnection> Link = FCollabTcpConnection::ConnectTo(Address, Port, ConnectError);
+			if (!Link)
+			{
+				UE_LOG(LogCollabNet, Warning, TEXT("Could not open a link for a guest through the relay: %s"), *ConnectError.ToString());
+				continue;
+			}
+			const TSharedRef<FJsonObject> Accept = CollabProtocol::MakeMessage(TEXT("relay_accept"));
+			Accept->SetStringField(TEXT("code"), Code);
+			Accept->SetStringField(TEXT("ticket"), Ticket);
+			Link->Send(CollabProtocol::ToJsonString(Accept));
+			UE_LOG(LogCollabNet, Log, TEXT("Guest arriving through the relay %s"), *RelayName);
+			OutNewGuests.Add(MoveTemp(Link));
+		}
+	}
+
+	if (!bAlive)
+	{
+		Fail(State == EState::Registering
+			? FText::Format(LOCTEXT("RelayUnreachable", "Could not reach the relay {0} (server down, unknown name, wrong address in Editor Preferences, or no internet?)."), FText::FromString(RelayName))
+			: FText::Format(LOCTEXT("RelayLost", "Lost the connection to the relay {0}."), FText::FromString(RelayName)));
+	}
+	else if (State == EState::Registering && Now - OpenedAt > RelayRegisterTimeout)
+	{
+		Fail(FText::Format(LOCTEXT("RelayTimeout", "The relay {0} didn't answer (server down, or a firewall blocks the port?)."), FText::FromString(RelayName)));
+	}
+	else if (State == EState::Open && Now - LastHeard > RelayTimeout)
+	{
+		Fail(FText::Format(LOCTEXT("RelaySilent", "Lost the connection to the relay {0} (no answer for 35 s)."), FText::FromString(RelayName)));
+	}
+	else if (State == EState::Open && Now - LastPing >= RelayPingInterval)
+	{
+		LastPing = Now;
+		Control->Send(CollabProtocol::ToJsonString(CollabProtocol::MakeMessage(TEXT("relay_ping"))));
+	}
+	return State;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

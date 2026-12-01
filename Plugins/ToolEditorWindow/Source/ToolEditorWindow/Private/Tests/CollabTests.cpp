@@ -37,21 +37,30 @@ namespace CollabTests
 	struct FScopedSettings
 	{
 		FScopedSettings(bool bBus, bool bEdits)
+			: FScopedSettings(bBus ? ECollabTransport::MessageBus : ECollabTransport::Direct, bEdits)
+		{
+		}
+		FScopedSettings(ECollabTransport Transport, bool bEdits, const FString& RelayServer = FString())
 		{
 			UCollabSettings* Settings = GetMutableDefault<UCollabSettings>();
-			Saved = { Settings->bUseMessageBus, Settings->bSyncLevelEdits, Settings->DefaultPort };
-			Settings->bUseMessageBus = bBus;
+			Saved = { Settings->Transport, Settings->bSyncLevelEdits, Settings->DefaultPort, Settings->RelayServer };
+			Settings->Transport = Transport;
 			Settings->bSyncLevelEdits = bEdits;
 			Settings->DefaultPort = TestPort;
+			if (!RelayServer.IsEmpty())
+			{
+				Settings->RelayServer = RelayServer;
+			}
 		}
 		~FScopedSettings()
 		{
 			UCollabSettings* Settings = GetMutableDefault<UCollabSettings>();
-			Settings->bUseMessageBus = Saved.Get<0>();
+			Settings->Transport = Saved.Get<0>();
 			Settings->bSyncLevelEdits = Saved.Get<1>();
 			Settings->DefaultPort = Saved.Get<2>();
+			Settings->RelayServer = Saved.Get<3>();
 		}
-		TTuple<bool, bool, int32> Saved;
+		TTuple<ECollabTransport, bool, int32, FString> Saved;
 	};
 
 	/** Waits (frame by frame, so the sessions tick) until Condition holds or Timeout seconds pass, then runs Then. */
@@ -68,6 +77,14 @@ namespace CollabTests
 			}
 			return false;
 		}));
+	}
+
+	/** Relay to test against, from -CollabRelay=IP:port (the scripts start a local one). Empty: relay tests are skipped. */
+	FString RelayServer()
+	{
+		FString Server;
+		FParse::Value(FCommandLine::Get(), TEXT("CollabRelay="), Server);
+		return Server;
 	}
 
 	TArray<TSharedPtr<FJsonValue>> OneOp(const TSharedRef<FJsonObject>& Op)
@@ -96,11 +113,25 @@ bool FCollabInviteLinkTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Bus link parses"), ParseInviteLink(TEXT("UDCOLLAB://bus/K3F9ZZZZ"), Link, Error));
 	TestTrue(TEXT("Bus link is bus"), Link.bMessageBus);
 
+	TestTrue(TEXT("Relay link parses"), ParseInviteLink(TEXT("udcollab://RELAY@51.83.79.157:7780/k3f9zzzz"), Link, Error));
+	TestTrue(TEXT("Relay link is relay"), Link.bRelay && !Link.bMessageBus);
+	TestEqual(TEXT("Relay address"), Link.Address, FString(TEXT("51.83.79.157")));
+	TestEqual(TEXT("Relay port"), static_cast<int32>(Link.Port), 7780);
+	TestEqual(TEXT("Relay round trip"), MakeInviteLink(Link), FString(TEXT("udcollab://relay@51.83.79.157:7780/K3F9ZZZZ")));
+	TestFalse(TEXT("Relay link without port"), ParseInviteLink(TEXT("udcollab://relay@51.83.79.157/ABCD"), Link, Error));
+	TestTrue(TEXT("TCP link is not relay"), ParseInviteLink(TEXT("udcollab://10.0.0.2:7777/ABCD"), Link, Error) && !Link.bRelay);
+
 	TestFalse(TEXT("Wrong scheme"), ParseInviteLink(TEXT("http://192.168.1.12:7777/ABCD"), Link, Error));
 	TestFalse(TEXT("No code"), ParseInviteLink(TEXT("udcollab://192.168.1.12:7777/"), Link, Error));
 	TestFalse(TEXT("No port"), ParseInviteLink(TEXT("udcollab://192.168.1.12/ABCD"), Link, Error));
 	TestFalse(TEXT("Port 0"), ParseInviteLink(TEXT("udcollab://192.168.1.12:0/ABCD"), Link, Error));
-	TestFalse(TEXT("Hostname"), ParseInviteLink(TEXT("udcollab://myhost:7777/ABCD"), Link, Error));
+	TestTrue(TEXT("Host name"), ParseInviteLink(TEXT("udcollab://MyHost:7777/ABCD"), Link, Error) && Link.Address == TEXT("myhost"));
+	TestTrue(TEXT("Relay by name"), ParseInviteLink(TEXT("udcollab://relay@collab.impin.fr:7780/ABCD"), Link, Error) && Link.bRelay && Link.Address == TEXT("collab.impin.fr") && Link.Port == 7780);
+	TestEqual(TEXT("Relay by name round trip"), MakeInviteLink(Link), FString(TEXT("udcollab://relay@collab.impin.fr:7780/ABCD")));
+	TestFalse(TEXT("Host name with bad characters"), ParseInviteLink(TEXT("udcollab://my_host:7777/ABCD"), Link, Error));
+	TestFalse(TEXT("Host name without port"), ParseInviteLink(TEXT("udcollab://relay@collab.impin.fr/ABCD"), Link, Error));
+	TestFalse(TEXT("Port out of range"), ParseInviteLink(TEXT("udcollab://collab.impin.fr:70000/ABCD"), Link, Error));
+	TestFalse(TEXT("Invalid IPv4"), ParseInviteLink(TEXT("udcollab://999.1.1.1:7777/ABCD"), Link, Error));
 	TestFalse(TEXT("Code too short"), ParseInviteLink(TEXT("udcollab://bus/AB"), Link, Error));
 	TestFalse(TEXT("Code with symbols"), ParseInviteLink(TEXT("udcollab://bus/AB<script>"), Link, Error));
 	TestFalse(TEXT("Empty"), ParseInviteLink(TEXT(""), Link, Error));
@@ -305,6 +336,75 @@ bool FCollabWrongCodeTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("Clear error"), Guest->GetStatusKind() == FCollabSession::EStatusKind::Error && Guest->GetStatusText().ToString().Contains(TEXT("code")));
 			TestEqual(TEXT("Host has nobody"), Host->GetParticipants().Num(), 0);
 			Host->Leave();
+			Settings.Reset();
+		});
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCollabRelayTest, "Collab.Session.Relay", CollabTests::Flags)
+bool FCollabRelayTest::RunTest(const FString& Parameters)
+{
+	// By name, so the background DNS path is covered too
+	const FString Relay = CollabTests::RelayServer().Replace(TEXT("127.0.0.1"), TEXT("localhost"));
+	if (Relay.IsEmpty())
+	{
+		AddInfo(TEXT("Skipped: needs a relay, -CollabRelay=IP:port (Scripts/run-tests.sh starts one when node is installed)."));
+		return true;
+	}
+
+	TSharedPtr<CollabTests::FScopedSettings> Settings = MakeShared<CollabTests::FScopedSettings>(ECollabTransport::Relay, true, Relay);
+	TSharedPtr<FCollabSession> Host = MakeShared<FCollabSession>();
+	TSharedPtr<FCollabSession> First = MakeShared<FCollabSession>();
+	TSharedPtr<FCollabSession> Second = MakeShared<FCollabSession>();
+	TSharedPtr<FCollabSession> Stranger = MakeShared<FCollabSession>();
+
+	if (!TestTrue(TEXT("Host starts"), Host->Host()))
+	{
+		return false;
+	}
+	TestTrue(TEXT("No link before the relay confirms"), Host->GetInviteLink().IsEmpty());
+
+	CollabTests::WaitFor(this, 8.0,
+		[Host]() { return !Host->GetInviteLink().IsEmpty(); },
+		[this, Host, First, Second, Stranger, Relay](bool bMet)
+		{
+			TestTrue(TEXT("Relay registers the session"), bMet);
+			const FString Link = Host->GetInviteLink();
+			TestEqual(TEXT("Link points at the relay"), Link, FString::Printf(TEXT("udcollab://relay@%s/%s"), *Relay, *Link.RightChop(Link.Find(TEXT("/"), ESearchCase::IgnoreCase, ESearchDir::FromEnd) + 1)));
+			TestTrue(TEXT("First guest starts joining with the link as is"), First->Join(Link));
+			TestTrue(TEXT("Second guest starts joining"), Second->Join(Link));
+			TestTrue(TEXT("Stranger starts joining"), Stranger->Join(FString::Printf(TEXT("udcollab://relay@%s/NOSUCHCODE"), *Relay)));
+		});
+
+	CollabTests::WaitFor(this, 12.0,
+		[Host, First, Second, Stranger]()
+		{
+			return First->GetPhase() == FCollabSession::EPhase::Joined && Second->GetPhase() == FCollabSession::EPhase::Joined
+				&& Host->GetParticipants().Num() == 2 && Second->GetParticipants().Num() == 2 && Stranger->IsIdle();
+		},
+		[this, Host, First, Second, Stranger](bool bMet)
+		{
+			TestTrue(TEXT("Both guests joined through the relay and see each other"), bMet);
+			TestTrue(TEXT("Guest's level saving is locked"), First->IsSavingLocked());
+			TestTrue(TEXT("Wrong code: the relay says so"), Stranger->GetStatusKind() == FCollabSession::EStatusKind::Error
+				&& Stranger->GetStatusText().ToString().Contains(TEXT("relay")));
+			First->Leave();
+		});
+
+	CollabTests::WaitFor(this, 4.0,
+		[Host, Second]() { return Host->GetParticipants().Num() == 1 && Second->GetParticipants().Num() == 1; },
+		[this, Host](bool bMet)
+		{
+			TestTrue(TEXT("A guest leaving is seen right away (its bye crossed the relay)"), bMet);
+			Host->Leave();
+		});
+
+	CollabTests::WaitFor(this, 4.0,
+		[Second]() { return Second->IsIdle(); },
+		[this, Second, Settings](bool bMet) mutable
+		{
+			TestTrue(TEXT("Remaining guest notices the host closed the session"), bMet);
+			TestTrue(TEXT("With a clear message"), Second->GetStatusText().ToString().Contains(TEXT("closed")));
 			Settings.Reset();
 		});
 	return true;
@@ -544,6 +644,14 @@ namespace CollabE2E
 	FString LinkFile() { return FPaths::ProjectSavedDir() / TEXT("CollabE2E") / TEXT("link.txt"); }
 	bool IsEnabled() { return FParse::Param(FCommandLine::Get(), TEXT("CollabE2E")); }
 	bool UseBus() { return FParse::Param(FCommandLine::Get(), TEXT("CollabBus")); }
+	/** -CollabRelay=IP:port: the host goes through that relay and the guest uses the link unchanged. */
+	bool UseRelay() { return !CollabTests::RelayServer().IsEmpty(); }
+
+	TSharedPtr<CollabTests::FScopedSettings> MakeSettings()
+	{
+		const ECollabTransport Transport = UseRelay() ? ECollabTransport::Relay : UseBus() ? ECollabTransport::MessageBus : ECollabTransport::Direct;
+		return MakeShared<CollabTests::FScopedSettings>(Transport, true, CollabTests::RelayServer());
+	}
 
 	AActor* FindActor(const TCHAR* Name = ActorName)
 	{
@@ -619,23 +727,30 @@ bool FCollabE2EHostTest::RunTest(const FString& Parameters)
 		return true;
 	}
 
-	TSharedPtr<CollabTests::FScopedSettings> Settings = MakeShared<CollabTests::FScopedSettings>(CollabE2E::UseBus(), true);
+	TSharedPtr<CollabTests::FScopedSettings> Settings = CollabE2E::MakeSettings();
 	TSharedPtr<FCollabSession> Host = MakeShared<FCollabSession>();
 	if (!TestTrue(TEXT("Host opens"), Host->Host()))
 	{
 		return false;
 	}
 
-	// Publish the link for the guest process (loopback address for TCP)
-	FString Link = Host->GetInviteLink();
-	if (!CollabE2E::UseBus())
-	{
-		const FString Code = Link.RightChop(Link.Find(TEXT("/"), ESearchCase::IgnoreCase, ESearchDir::FromEnd) + 1);
-		Link = FString::Printf(TEXT("udcollab://127.0.0.1:%d/%s"), CollabTests::TestPort, *Code);
-	}
-	FFileHelper::SaveStringToFile(Link, *CollabE2E::LinkFile());
-
+	// Publish the link for the guest process: as is for the bus and the relay (once it confirmed), loopback for TCP
 	TArray<CollabE2E::FStep> Steps;
+	Steps.Add({ TEXT("link ready"), 15.0,
+		[Host]()
+		{
+			FString Link = Host->GetInviteLink();
+			if (Link.IsEmpty())
+			{
+				return false;
+			}
+			if (!CollabE2E::UseBus() && !CollabE2E::UseRelay())
+			{
+				const FString Code = Link.RightChop(Link.Find(TEXT("/"), ESearchCase::IgnoreCase, ESearchDir::FromEnd) + 1);
+				Link = FString::Printf(TEXT("udcollab://127.0.0.1:%d/%s"), CollabTests::TestPort, *Code);
+			}
+			return FFileHelper::SaveStringToFile(Link, *CollabE2E::LinkFile());
+		}, nullptr });
 	Steps.Add({ TEXT("guest joins"), 90.0, [Host]() { return Host->GetParticipants().Num() == 1; }, nullptr });
 	Steps.Add({ TEXT("guest's new actor arrives at its position"), 90.0,
 		[]() { const AActor* Actor = CollabE2E::FindActor(); return Actor && FMath::IsNearlyEqual(Actor->GetActorLocation().X, CollabE2E::GuestX, 0.1); },
@@ -661,7 +776,7 @@ bool FCollabE2EGuestTest::RunTest(const FString& Parameters)
 		return true;
 	}
 
-	TSharedPtr<CollabTests::FScopedSettings> Settings = MakeShared<CollabTests::FScopedSettings>(CollabE2E::UseBus(), true);
+	TSharedPtr<CollabTests::FScopedSettings> Settings = CollabE2E::MakeSettings();
 	TSharedPtr<FCollabSession> Guest = MakeShared<FCollabSession>();
 
 	TArray<CollabE2E::FStep> Steps;
