@@ -1,34 +1,90 @@
 [
 	{
-		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/ToolEditorWindow.cpp",
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/CollabConnection.cpp",
 		"arguments": [
-			"/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
 			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
 		],
-		"directory": "/home/ernicani/UnrealEngine-5.8.2/Engine/Source"
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/CollabLevelSync.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/CollabProtocol.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/CollabSession.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/CollabSettings.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/SCollabPanel.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/Tests/CollabTests.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
+	},
+	{
+		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/ToolEditorWindow.cpp",
+		"arguments": [
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
+		],
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
 	},
 	{
 		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/ToolEditorWindowCommands.cpp",
 		"arguments": [
-			"/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
 			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
 		],
-		"directory": "/home/ernicani/UnrealEngine-5.8.2/Engine/Source"
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
 	},
 	{
 		"file": "/home/ernicani/Documents/code/test/Tools/Plugins/ToolEditorWindow/Source/ToolEditorWindow/Private/ToolEditorWindowStyle.cpp",
 		"arguments": [
-			"/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
 			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/ToolEditorWindow.0.rsp"
 		],
-		"directory": "/home/ernicani/UnrealEngine-5.8.2/Engine/Source"
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
 	},
 	{
 		"file": "/home/ernicani/Documents/code/test/Tools/Source/Tools/Tools.cpp",
 		"arguments": [
-			"/home/ernicani/UnrealEngine-5.8.2/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
+			"/home/ernicani/UnrealEngine-5.8.2-src/Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/Linux_x64/v26_clang-20.1.8-rockylinux8/x86_64-unknown-linux-gnu/bin/clang++",
 			"@/home/ernicani/Documents/code/test/Tools/.vscode/compileCommands_Tools/Tools.1.rsp"
 		],
-		"directory": "/home/ernicani/UnrealEngine-5.8.2/Engine/Source"
+		"directory": "/home/ernicani/UnrealEngine-5.8.2-src/Engine/Source"
 	}
 ]
