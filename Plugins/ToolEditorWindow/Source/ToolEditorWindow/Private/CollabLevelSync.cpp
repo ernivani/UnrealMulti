@@ -406,6 +406,7 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 		return !Value->TryGetObject(Op) || !(*Op)->TryGetStringField(TEXT("op"), Type) || Type != TEXT("move");
 	}) == false;
 
+	PlayWorldMirrors.Reset();
 	TUniquePtr<FScopedTransaction> Transaction;
 	if (!bOnlyMoves)
 	{
@@ -453,11 +454,61 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 
 	Transaction.Reset();
 
+	// Outside the transaction: the play world is never part of the undo history
+	for (const TFunction<void()>& Mirror : PlayWorldMirrors)
+	{
+		Mirror();
+	}
+	PlayWorldMirrors.Reset();
+
 	if (GEditor && Result.Applied > 0)
 	{
 		GEditor->RedrawLevelEditingViewports(false);
 	}
 	return Result;
+}
+
+namespace
+{
+	ULevel* FindPlayLevel(const ULevel* EditorLevel)
+	{
+		UWorld* PlayWorld = GEditor ? GEditor->PlayWorld.Get() : nullptr;
+		if (!PlayWorld || !EditorLevel)
+		{
+			return nullptr;
+		}
+		// PIE levels are copies of the editor's, in packages renamed with a UEDPIE_N_ prefix
+		const FString EditorPackage = EditorLevel->GetOutermost()->GetName();
+		for (ULevel* Level : PlayWorld->GetLevels())
+		{
+			if (Level && UWorld::RemovePIEPrefix(Level->GetOutermost()->GetName()) == EditorPackage)
+			{
+				return Level;
+			}
+		}
+		return nullptr;
+	}
+}
+
+namespace
+{
+	/** Game worlds refuse to move Static objects, and level objects are Static by default: the game's copy becomes Movable. */
+	void SetPlayTransform(AActor* PlayActor, const FTransform& Transform)
+	{
+		USceneComponent* Root = PlayActor->GetRootComponent();
+		if (Root && Root->Mobility != EComponentMobility::Movable)
+		{
+			Root->SetMobility(EComponentMobility::Movable);
+		}
+		PlayActor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
+	}
+}
+
+AActor* FCollabLevelSync::FindPlayCounterpart(const AActor* EditorActor)
+{
+	ULevel* PlayLevel = EditorActor ? FindPlayLevel(EditorActor->GetLevel()) : nullptr;
+	AActor* Counterpart = PlayLevel ? FindObjectFast<AActor>(PlayLevel, EditorActor->GetFName()) : nullptr;
+	return IsValid(Counterpart) && Counterpart->IsA(EditorActor->GetClass()) ? Counterpart : nullptr;
 }
 
 bool FCollabLevelSync::ApplyMove(const FJsonObject& Op)
@@ -476,6 +527,14 @@ bool FCollabLevelSync::ApplyMove(const FJsonObject& Op)
 	Actor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
 	Actor->PostEditMove(true);
 	RememberTransform(Actor);
+
+	PlayWorldMirrors.Add([EditorActor = TWeakObjectPtr<AActor>(Actor), Transform]()
+	{
+		if (AActor* PlayActor = FindPlayCounterpart(EditorActor.Get()))
+		{
+			SetPlayTransform(PlayActor, Transform);
+		}
+	});
 	return true;
 }
 
@@ -496,6 +555,7 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 
 	FOutputDeviceNull IgnoredErrors;
 	bool bAnyApplied = false;
+	TArray<TPair<FName, FString>> AppliedValues;
 	for (const auto& Entry : (*Values)->Values)
 	{
 		FProperty* Property = Object->GetClass()->FindPropertyByName(FName(*Entry.Key));
@@ -511,9 +571,40 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 		FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
 		Object->PostEditChangeProperty(ChangedEvent);
 		bAnyApplied |= bImported;
+		if (bImported)
+		{
+			AppliedValues.Emplace(Property->GetFName(), Text);
+		}
 	}
 
 	RememberTransform(Actor);
+
+	// Same values on the play world's copy of that object (the actor itself, or one of its components)
+	if (!AppliedValues.IsEmpty() && Actor)
+	{
+		const FString SubPath = Object == Actor ? FString() : Object->GetPathName(Actor);
+		PlayWorldMirrors.Add([EditorActor = TWeakObjectPtr<AActor>(Actor), SubPath, Class = TWeakObjectPtr<UClass>(Object->GetClass()), AppliedValues]()
+		{
+			AActor* PlayActor = FindPlayCounterpart(EditorActor.Get());
+			UObject* PlayObject = !PlayActor ? nullptr : SubPath.IsEmpty() ? PlayActor : StaticFindObject(UObject::StaticClass(), PlayActor, *SubPath);
+			if (!PlayObject || PlayObject->GetClass() != Class.Get())
+			{
+				return;
+			}
+			FOutputDeviceNull Errors;
+			for (const TPair<FName, FString>& Value : AppliedValues)
+			{
+				if (FProperty* Property = PlayObject->GetClass()->FindPropertyByName(Value.Key))
+				{
+					// Same path as editing a PIE actor in the Details panel
+					PlayObject->PreEditChange(Property);
+					Property->ImportText_InContainer(*Value.Value, PlayObject, PlayObject, PPF_None, &Errors);
+					FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
+					PlayObject->PostEditChangeProperty(ChangedEvent);
+				}
+			}
+		});
+	}
 	return bAnyApplied;
 }
 
@@ -585,6 +676,35 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 		Actor->Rename(*NameText, nullptr, REN_DontCreateRedirectors);
 	}
 	RememberTransform(Actor);
+
+	// A copy in the game too, under the same name so later moves and deletes find it
+	PlayWorldMirrors.Add([EditorActor = TWeakObjectPtr<AActor>(Actor)]()
+	{
+		AActor* Source = EditorActor.Get();
+		ULevel* PlayLevel = Source ? FindPlayLevel(Source->GetLevel()) : nullptr;
+		if (!PlayLevel)
+		{
+			return;
+		}
+		if (AActor* Previous = FindObjectFast<AActor>(PlayLevel, Source->GetFName()))
+		{
+			// Replaced: the old one makes room for the new one's name
+			Previous->Rename(nullptr, nullptr, REN_DontCreateRedirectors);
+			Previous->Destroy();
+		}
+		FActorSpawnParameters SpawnParameters;
+		SpawnParameters.Template = Source;
+		SpawnParameters.OverrideLevel = PlayLevel;
+		SpawnParameters.Name = Source->GetFName();
+		SpawnParameters.NameMode = FActorSpawnParameters::ESpawnActorNameMode::Requested;
+		SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		const FTransform Transform = Source->GetActorTransform();
+		if (AActor* Spawned = PlayLevel->OwningWorld->SpawnActor(Source->GetClass(), &Transform, SpawnParameters))
+		{
+			// A Static template doesn't take the spawn transform in a running game
+			SetPlayTransform(Spawned, Transform);
+		}
+	});
 	return Actor->GetFName() == Name;
 }
 
@@ -597,6 +717,14 @@ bool FCollabLevelSync::ApplyDelete(const FJsonObject& Op)
 		return false;
 	}
 	KnownTransforms.Remove(Path);
+	// Found before the editor actor is renamed away
+	PlayWorldMirrors.Add([PlayActor = TWeakObjectPtr<AActor>(FindPlayCounterpart(Actor))]()
+	{
+		if (AActor* Gone = PlayActor.Get())
+		{
+			Gone->Destroy();
+		}
+	});
 	FreeActorName(Actor->GetLevel(), Actor->GetFName());
 	return true;
 }

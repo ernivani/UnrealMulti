@@ -29,6 +29,9 @@ class UWorld;
  *
  * Remote ops are applied inside one undo transaction and never echoed back. Only actors of the editor world's levels
  * can be touched: a peer can't reach assets, other worlds or editor objects.
+ *
+ * While a Play In Editor session runs here, each applied op is replayed on the matching actor of the play world too
+ * (same level, same name), so a playtester sees the others' edits live. That replay is outside the undo history.
  */
 class FCollabLevelSync
 {
@@ -72,6 +75,9 @@ public:
 
 	static UWorld* GetEditorWorld();
 
+	/** The play world (PIE/Simulate) actor matching an editor actor (same level, same name), or null. */
+	static AActor* FindPlayCounterpart(const AActor* EditorActor);
+
 	/** Exposed for tests. */
 	static FString ExportActor(AActor* Actor);
 	static TSharedPtr<FJsonObject> MakeSpawnOp(AActor* Actor);
@@ -91,6 +97,9 @@ private:
 	static void FreeActorName(ULevel* Level, FName Name);
 
 	void RememberTransform(const AActor* Actor);
+
+	/** Replays on the play world what was just applied to the editor world; run after the undo transaction closes. */
+	TArray<TFunction<void()>> PlayWorldMirrors;
 
 	bool bCapturing = false;
 	bool bApplying = false;

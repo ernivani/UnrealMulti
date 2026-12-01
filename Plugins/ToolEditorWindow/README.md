@@ -16,6 +16,12 @@ Collab Presence : **un bouton, un lien, connecté**, même par internet. Rien à
 
 Testé avec Unreal Engine 5.8 sous Linux. Le code n'utilise que des API multiplateformes, mais **la version Windows n'a pas encore été compilée ni testée** : à faire avant de la diffuser (voir « Limites »).
 
+### Mettre à jour (Windows)
+
+Après chaque `git pull` qui touche au plugin, il faut recompiler **éditeur fermé**. Double-clic sur `Scripts/update-and-launch.bat` : il récupère la dernière version, compile et ouvre l'éditeur, sans ouvrir Visual Studio (il faut juste ses outils de compilation C++ installés). Si le moteur n'est pas dans `C:\Program Files\Epic Games\UE_5.8`, passer son dossier en argument.
+
+**Jamais de Live Coding** (Ctrl+Alt+F11) après une mise à jour du plugin : il ne sait pas changer la structure des classes et fait planter l'éditeur.
+
 ## Usage
 
 Menu **Window → Collab Presence** (ou le bouton de la barre d'outils).
@@ -39,6 +45,9 @@ L'invité n'a rien à choisir : le lien dit comment se connecter.
 
 - **Chaque participant a sa couleur.** Sa caméra (mesh + cône de vision) s'affiche avec son nom au-dessus, un texte 3D qui fait face à ta vue. Les objets qu'il sélectionne sont teintés de sa couleur.
 - **Sélectionner sa caméra** affiche l'aperçu de sa vue dans un coin du viewport. Elle ne peut pas être déplacée. **Suppr** la masque pour la session et **Ctrl+Z** la fait revenir.
+- **En jeu** : quand quelqu'un lance Play In Editor (ou Simulate), sa ligne affiche « ▶ in Play (PIE) » (ou « ▶ simulating ») et son nom au-dessus de sa caméra devient « Nom (playing) ».
+- **Modifier pendant que quelqu'un joue** : les déplacements, propriétés, créations et suppressions des autres arrivent aussi **dans ton PIE en cours**, en direct (pas seulement dans ton niveau d'éditeur). Dans le jeu, un objet Static déplacé devient Movable (sinon Unreal refuse de le bouger) ; le niveau, lui, n'est pas modifié. Ces changements dans le jeu ne vont pas dans l'historique Ctrl+Z.
+- **Voir le playtest des autres** : pendant son PIE, son personnage (Manny, ou le mesh de son pawn) apparaît dans ton niveau et bouge en temps réel, animé, avec « Nom (playing) » au-dessus. Seule la pose du squelette circule (~15 fois par seconde, quelques Ko), pas de vidéo. Le fantôme n'est jamais sauvegardé ni synchronisé, et disparaît dès que son PIE s'arrête. **Si vous jouez tous les deux**, chacun voit le personnage de l'autre directement dans son jeu (sans collision : on se traverse) ; quand tu arrêtes ton PIE, il revient dans ton niveau d'éditeur.
 - **Follow** : ta vue suit la sienne, et il voit « follows your view ». **Go to** : ta vue va une fois à sa position.
 - **Modifications** (si la synchronisation est active) : tout passe par le système de transactions de l'éditeur, donc gizmo, panneau Details, création, suppression, copier-coller, **Ctrl+Z et Ctrl+Y**. Une modification reçue apparaît dans ton historique sous le nom « Collab: change by … ».
 - **Seul l'hôte enregistre le niveau.** Chez un invité, la sauvegarde du niveau de la session est bloquée : deux copies du même `.umap` enregistrées chacune de son côté feraient un conflit impossible à fusionner. Les modifications des invités arrivent chez l'hôte, qui enregistre et commit.

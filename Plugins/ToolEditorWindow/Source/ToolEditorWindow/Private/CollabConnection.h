@@ -26,6 +26,9 @@ public:
 	/** False while a TCP connect is still in progress. */
 	virtual bool IsReady() const { return true; }
 
+	/** Bytes queued but not sent yet: lets frequent, replaceable messages be skipped on a slow link. */
+	virtual int32 GetPendingBytes() const { return 0; }
+
 	/**
 	 * Graceful close: what's queued still goes out, then the link says it's done.
 	 * Keep calling Update() until it returns false: closing a TCP socket with unread data sends a reset,
@@ -52,6 +55,7 @@ public:
 	virtual void Send(const FString& Json) override;
 	virtual bool Update(TArray<FString>& OutMessages) override;
 	virtual bool IsReady() const override { return !bConnecting && !Resolve.IsValid(); }
+	virtual int32 GetPendingBytes() const override { return OutBuffer.Num(); }
 	virtual void BeginClose() override { bClosing = true; }
 	virtual FString Describe() const override { return Description; }
 

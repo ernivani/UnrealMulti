@@ -2,6 +2,10 @@
 
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "Components/PoseableMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "GameFramework/GameModeBase.h"
+#include "Misc/Base64.h"
 #include "CollabConnection.h"
 #include "Engine/StaticMesh.h"
 #include "LevelEditorViewport.h"
@@ -546,6 +550,98 @@ bool FCollabLevelSyncTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCollabPlayWorldTest, "Collab.LevelSync.PlayWorld", CollabTests::Flags)
+bool FCollabPlayWorldTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = FCollabLevelSync::GetEditorWorld();
+	if (!TestNotNull(TEXT("Editor world"), World) || GEditor->PlayWorld)
+	{
+		return false;
+	}
+
+	// Exists before PIE starts, so the game has its copy
+	FActorSpawnParameters SpawnParameters;
+	SpawnParameters.Name = MakeUniqueObjectName(World->PersistentLevel, AStaticMeshActor::StaticClass(), TEXT("CollabPlayTarget"));
+	TWeakObjectPtr<AStaticMeshActor> Target = World->SpawnActor<AStaticMeshActor>(FVector(0, 0, 100), FRotator::ZeroRotator, SpawnParameters);
+	if (!TestTrue(TEXT("Target spawned"), Target.IsValid()))
+	{
+		return false;
+	}
+	TSharedPtr<FCollabLevelSync> Sync = MakeShared<FCollabLevelSync>();
+
+	FRequestPlaySessionParams Params;
+	Params.WorldType = EPlaySessionWorldType::PlayInEditor;
+	GEditor->RequestPlaySession(Params);
+
+	CollabTests::WaitFor(this, 30.0,
+		[]() { return GEditor->PlayWorld != nullptr; },
+		[this, Target, Sync, World](bool bMet)
+		{
+			if (!TestTrue(TEXT("PIE started"), bMet) || !TestNotNull(TEXT("Game has the target"), FCollabLevelSync::FindPlayCounterpart(Target.Get())))
+			{
+				return;
+			}
+			const FString Path = Target->GetPathName();
+
+			// A peer moves it: the game's copy moves too
+			const TSharedRef<FJsonObject> Move = MakeShared<FJsonObject>();
+			Move->SetStringField(TEXT("op"), TEXT("move"));
+			Move->SetStringField(TEXT("path"), Path);
+			CollabProtocol::WriteTransform(*Move, FTransform(FRotator(0, 90, 0), FVector(500, 600, 700)));
+			Sync->ApplyOps(CollabTests::OneOp(Move), TEXT("Peer"));
+			const AActor* InGame = FCollabLevelSync::FindPlayCounterpart(Target.Get());
+			TestTrue(TEXT("Moved in the game"), InGame && InGame->GetActorLocation().Equals(FVector(500, 600, 700), 0.01));
+			TestTrue(TEXT("Rotated in the game"), InGame && InGame->GetActorRotation().Equals(FRotator(0, 90, 0), 0.01f));
+
+			// A property of a component
+			const TSharedRef<FJsonObject> Values = MakeShared<FJsonObject>();
+			Values->SetStringField(TEXT("RelativeScale3D"), TEXT("(X=2.000000,Y=3.000000,Z=4.000000)"));
+			const TSharedRef<FJsonObject> Props = MakeShared<FJsonObject>();
+			Props->SetStringField(TEXT("op"), TEXT("props"));
+			Props->SetStringField(TEXT("path"), Target->GetStaticMeshComponent()->GetPathName());
+			Props->SetObjectField(TEXT("props"), Values);
+			Sync->ApplyOps(CollabTests::OneOp(Props), TEXT("Peer"));
+			TestTrue(TEXT("Property changed in the game"), InGame && InGame->GetActorScale3D().Equals(FVector(2, 3, 4), 1e-3));
+
+			// A new actor: appears in the game under the same name
+			FActorSpawnParameters NewParameters;
+			NewParameters.Name = MakeUniqueObjectName(World->PersistentLevel, AStaticMeshActor::StaticClass(), TEXT("CollabPlayNew"));
+			AStaticMeshActor* Sender = World->SpawnActor<AStaticMeshActor>(FVector(-300, 0, 50), FRotator::ZeroRotator, NewParameters);
+			const TSharedPtr<FJsonObject> Spawn = FCollabLevelSync::MakeSpawnOp(Sender);
+			const FName NewName = Sender->GetFName();
+			World->EditorDestroyActor(Sender, true);
+			Sender->Rename(nullptr, nullptr, REN_DontCreateRedirectors);
+			TestEqual(TEXT("Spawn applied"), Sync->ApplyOps(CollabTests::OneOp(Spawn.ToSharedRef()), TEXT("Peer")).Applied, 1);
+			AActor* NewInEditor = FindObjectFast<AActor>(World->PersistentLevel, NewName);
+			const AActor* NewInGame = FCollabLevelSync::FindPlayCounterpart(NewInEditor);
+			TestTrue(TEXT("New actor in the game, same name, same place"), NewInGame && NewInGame->GetActorLocation().Equals(FVector(-300, 0, 50), 0.01));
+			TestTrue(TEXT("It plays (BeginPlay ran)"), NewInGame && NewInGame->HasActorBegunPlay());
+
+			// Deleted: gone from the game too
+			const TSharedRef<FJsonObject> Delete = MakeShared<FJsonObject>();
+			Delete->SetStringField(TEXT("op"), TEXT("delete"));
+			Delete->SetStringField(TEXT("path"), Path);
+			TWeakObjectPtr<AActor> TargetInGame = FCollabLevelSync::FindPlayCounterpart(Target.Get());
+			Sync->ApplyOps(CollabTests::OneOp(Delete), TEXT("Peer"));
+			TestTrue(TEXT("Deleted in the game"), !TargetInGame.IsValid() || !IsValid(TargetInGame.Get()) || TargetInGame->IsActorBeingDestroyed());
+
+			if (NewInEditor)
+			{
+				World->EditorDestroyActor(NewInEditor, true);
+			}
+			GEditor->RequestEndPlayMap();
+		});
+
+	CollabTests::WaitFor(this, 30.0,
+		[]() { return GEditor->PlayWorld == nullptr; },
+		[this, Sync](bool bMet) mutable
+		{
+			TestTrue(TEXT("PIE stopped"), bMet);
+			Sync.Reset();
+		});
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCollabCaptureTest, "Collab.LevelSync.Capture", CollabTests::Flags)
 bool FCollabCaptureTest::RunTest(const FString& Parameters)
 {
@@ -941,18 +1037,49 @@ bool FCollabPresenceTest::RunTest(const FString& Parameters)
 			TestTrue(TEXT("Panel counts the selection"), Seen.Num() == 1 && Seen[0].SelectionCount == 1 && Seen[0].bHasCamera);
 		} });
 
-	// PIE during the session: the game world never shows a participant camera
-	Steps.Add({ TEXT("play in editor starts"), 30.0,
-		[Client, TargetPath]()
+	// PIE during the session: the game world never shows a participant camera, and each side sees the other playing
+	TSharedPtr<bool> bGuestSawHostPlay = MakeShared<bool>(false);
+	TSharedPtr<bool> bGuestSawHostStop = MakeShared<bool>(false);
+	TSharedPtr<FString> HostAvatarMesh = MakeShared<FString>();
+	auto ReadHostPlay = [bGuestSawHostPlay, bGuestSawHostStop, HostAvatarMesh](const TArray<FString>& Messages)
+	{
+		for (const FString& Json : Messages)
 		{
-			// Keep the guest alive while PIE boots
-			Client->Send(TEXT("{\"type\":\"state\"}"));
-			TArray<FString> Ignored;
-			Client->Update(Ignored);
+			FString Type;
+			const TSharedPtr<FJsonObject> Message = CollabProtocol::ParseMessage(Json, Type);
+			int32 Bones = 0;
+			if (Message && Type == TEXT("avatar") && Message->TryGetNumberField(TEXT("n"), Bones) && Bones > 0)
+			{
+				Message->TryGetStringField(TEXT("mesh"), *HostAvatarMesh);
+			}
+			int32 Play = -1;
+			if (Message && Type == TEXT("state") && Message->TryGetNumberField(TEXT("play"), Play))
+			{
+				if (Play == 1)
+				{
+					*bGuestSawHostPlay = true;
+				}
+				else if (Play == 0 && *bGuestSawHostPlay)
+				{
+					*bGuestSawHostStop = true;
+				}
+			}
+		}
+	};
+	Steps.Add({ TEXT("play in editor starts"), 30.0,
+		[Client, TargetPath, ReadHostPlay]()
+		{
+			// Keep the guest alive while PIE boots; it says it's in PIE too
+			Client->Send(TEXT("{\"type\":\"state\",\"play\":1}"));
+			TArray<FString> Messages;
+			Client->Update(Messages);
+			ReadHostPlay(Messages);
 			if (!GEditor->PlayWorld && !GEditor->IsPlaySessionRequestQueued())
 			{
+				// The third person template's game mode: the player is Manny, whose pose streams to the others
 				FRequestPlaySessionParams Params;
 				Params.WorldType = EPlaySessionWorldType::PlayInEditor;
+				Params.GameModeOverride = LoadClass<AGameModeBase>(nullptr, TEXT("/Game/ThirdPerson/Blueprints/BP_ThirdPersonGameMode.BP_ThirdPersonGameMode_C"));
 				GEditor->RequestPlaySession(Params);
 			}
 			return GEditor->PlayWorld != nullptr;
@@ -968,15 +1095,83 @@ bool FCollabPresenceTest::RunTest(const FString& Parameters)
 				}
 			}
 			TestEqual(TEXT("No participant camera visible in the game"), VisibleCameras, 0);
+		} });
+	// The guest "plays" too: it sends Manny in its rest pose at a known spot, the host shows a ghost there
+	const FString MannyPath = TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple");
+	const FVector GhostLocation(400, -300, 120);
+	const FString GuestAvatar = [&MannyPath, &GhostLocation]()
+	{
+		const USkeletalMesh* Manny = LoadObject<USkeletalMesh>(nullptr, *MannyPath);
+		if (!Manny)
+		{
+			return FString();
+		}
+		TArray<float> Floats;
+		for (const FTransform& Bone : Manny->GetRefSkeleton().GetRefBonePose())
+		{
+			const FVector T = Bone.GetTranslation();
+			const FQuat Q = Bone.GetRotation();
+			Floats.Append({ float(T.X), float(T.Y), float(T.Z), float(Q.X), float(Q.Y), float(Q.Z), float(Q.W) });
+		}
+		const TSharedRef<FJsonObject> Avatar = CollabProtocol::MakeMessage(TEXT("avatar"));
+		Avatar->SetStringField(TEXT("mesh"), MannyPath);
+		const TSharedRef<FJsonObject> Transform = MakeShared<FJsonObject>();
+		CollabProtocol::WriteTransform(*Transform, FTransform(FRotator(0, 45, 0), GhostLocation));
+		Avatar->SetObjectField(TEXT("xf"), Transform);
+		Avatar->SetNumberField(TEXT("n"), Manny->GetRefSkeleton().GetNum());
+		Avatar->SetStringField(TEXT("pose"), FBase64::Encode(reinterpret_cast<const uint8*>(Floats.GetData()), Floats.Num() * sizeof(float)));
+		return CollabProtocol::ToJsonString(Avatar);
+	}();
+	TestFalse(TEXT("Manny is in the project"), GuestAvatar.IsEmpty());
+	// While we play, the others' ghosts live in our game world; otherwise in the editor level
+	const auto FindGhost = [](bool bInEditorWorld = false) -> AActor*
+	{
+		UWorld* World = !bInEditorWorld && GEditor->PlayWorld ? GEditor->PlayWorld.Get() : FCollabLevelSync::GetEditorWorld();
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (It->GetActorLabel().StartsWith(TEXT("Playtest of")))
+			{
+				return *It;
+			}
+		}
+		return nullptr;
+	};
+
+	Steps.Add({ TEXT("each side sees the other in PIE"), 10.0,
+		[Client, Host, ReadHostPlay, bGuestSawHostPlay, HostAvatarMesh, GuestAvatar, FindGhost, GhostLocation]()
+		{
+			Client->Send(TEXT("{\"type\":\"state\",\"play\":1}"));
+			Client->Send(GuestAvatar);
+			TArray<FString> Messages;
+			Client->Update(Messages);
+			ReadHostPlay(Messages);
+			const TArray<FCollabParticipantInfo> Seen = Host->GetParticipants();
+			const AActor* Ghost = FindGhost();
+			return *bGuestSawHostPlay && Seen.Num() == 1 && Seen[0].PlayMode == ECollabPlayMode::PlayInEditor
+				&& !HostAvatarMesh->IsEmpty() && Ghost && Ghost->GetActorLocation().Equals(GhostLocation, 1.0);
+		},
+		[this, HostAvatarMesh, FindGhost, MannyPath]()
+		{
+			TestTrue(TEXT("The host's playing character streams out (Manny's mesh)"), HostAvatarMesh->Contains(TEXT("SKM_")));
+			const AActor* Ghost = FindGhost();
+			const UPoseableMeshComponent* Pose = Ghost ? Ghost->FindComponentByClass<UPoseableMeshComponent>() : nullptr;
+			TestTrue(TEXT("The guest's character appears in the editor level, with its mesh"), Pose && Pose->GetSkinnedAsset() && Pose->GetSkinnedAsset()->GetPathName() == MannyPath);
+			TestTrue(TEXT("Ghost never saved"), Ghost && Ghost->HasAnyFlags(RF_Transient));
+			TestTrue(TEXT("Both playing: the guest's character is in our game, visible"), Ghost && Ghost->GetWorld() == GEditor->PlayWorld && !Ghost->IsHidden());
+			TestNull(TEXT("Not left behind in the editor level"), FindGhost(true));
+			TestFalse(TEXT("Ghost never synchronized"), Ghost && FCollabLevelSync::IsSyncedActor(Ghost, FCollabLevelSync::GetEditorWorld()));
 			GEditor->RequestEndPlayMap();
 		} });
 	Steps.Add({ TEXT("play in editor stops"), 30.0,
-		[Client]()
+		[Client, Host, ReadHostPlay, bGuestSawHostStop, FindGhost]()
 		{
-			Client->Send(TEXT("{\"type\":\"state\"}"));
-			TArray<FString> Ignored;
-			Client->Update(Ignored);
-			return GEditor->PlayWorld == nullptr;
+			Client->Send(TEXT("{\"type\":\"state\",\"play\":0}"));
+			TArray<FString> Messages;
+			Client->Update(Messages);
+			ReadHostPlay(Messages);
+			const TArray<FCollabParticipantInfo> Seen = Host->GetParticipants();
+			// The ghost leaves with the end of the guest's playtest
+			return GEditor->PlayWorld == nullptr && *bGuestSawHostStop && Seen.Num() == 1 && Seen[0].PlayMode == ECollabPlayMode::None && !FindGhost();
 		},
 		[this, Host]() { TestEqual(TEXT("Session survives PIE"), Host->GetParticipants().Num(), 1); } });
 

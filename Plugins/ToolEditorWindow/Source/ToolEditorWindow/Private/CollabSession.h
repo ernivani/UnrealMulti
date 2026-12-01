@@ -9,6 +9,7 @@
 
 class AActor;
 class ACameraActor;
+class FCollabAvatar;
 class FCollabBusHub;
 class FCollabConnection;
 class FCollabRelayHost;
@@ -20,6 +21,14 @@ class UMaterialInstanceDynamic;
 class UPrimitiveComponent;
 class UTextRenderComponent;
 class UWorld;
+
+/** Whether an editor is playing its level (sent as "play" in state messages). */
+enum class ECollabPlayMode : uint8
+{
+	None = 0,
+	PlayInEditor = 1,
+	Simulate = 2,
+};
 
 /** What the panel shows about one other participant. */
 struct FCollabParticipantInfo
@@ -34,6 +43,8 @@ struct FCollabParticipantInfo
 	bool bOnOtherLevel = false;
 	bool bDiverged = false;
 	bool bHasCamera = false;
+	/** In Play In Editor or Simulate right now. */
+	ECollabPlayMode PlayMode = ECollabPlayMode::None;
 };
 
 /**
@@ -113,6 +124,9 @@ private:
 		float Fov = 90.f;
 		int32 FollowingId = INDEX_NONE;
 		bool bDiverged = false;
+		ECollabPlayMode PlayMode = ECollabPlayMode::None;
+		/** Their player character while they playtest, replayed in our level. */
+		TSharedPtr<FCollabAvatar> Avatar;
 
 		TArray<FString> SelectionPaths;
 		TArray<TWeakObjectPtr<AActor>> SelectedActors;
@@ -143,6 +157,8 @@ private:
 	void TickJoined(double Now);
 	void SendToHost(const TSharedRef<FJsonObject>& Message);
 	void SendToGuests(const TSharedRef<FJsonObject>& Message, int32 ExceptId = INDEX_NONE);
+	/** For frequent messages the next one replaces: skipped on links that are already behind. */
+	void SendToGuestsIfKeepingUp(const TSharedRef<FJsonObject>& Message, int32 ExceptId = INDEX_NONE);
 	void SendToGuest(FGuestLink& Link, const TSharedRef<FJsonObject>& Message);
 	void SendOps(const TCHAR* Type, const TArray<TSharedPtr<FJsonValue>>& Ops, FGuestLink* OnlyTo);
 	void DropGuest(int32 LinkIndex, const FText& Reason);
@@ -165,6 +181,10 @@ private:
 	void ApplyEdit(const FJsonObject& Message, int32 AuthorId);
 	TSharedRef<FJsonObject> MakeFullState(const FParticipant& Participant) const;
 	void SendLocalState(double Now);
+	/** While we playtest: our character's pose for the others. */
+	void SendLocalAvatar(double Now);
+	void ApplyAvatar(FParticipant& Participant, const FJsonObject& Message);
+	void TickAvatars(float DeltaTime, double Now);
 	void ResetLocalSendState();
 	void OnFingerprint(const FJsonObject& Message);
 	FParticipant& AddParticipant(int32 Id, const FString& Name, const FString& Level);
@@ -183,6 +203,9 @@ private:
 
 	static UWorld* GetEditorWorld();
 	static FString GetLocalLevelName();
+	static ECollabPlayMode GetLocalPlayMode();
+	/** Name above the camera, with "playing" while they're in PIE. */
+	static FText MakeLabelText(const FParticipant& Participant);
 	static FLevelEditorViewportClient* GetActiveViewportClient();
 	static FString GetLocalIp();
 	static FString SanitizeName(const FString& Name);
@@ -229,6 +252,7 @@ private:
 	double LastSendTime = 0.0;
 	double LastHeartbeatTime = 0.0;
 	double LastFingerprintTime = 0.0;
+	double LastAvatarSendTime = 0.0;
 	bool bCameraSent = false;
 	FVector LastSentCamLocation = FVector::ZeroVector;
 	FRotator LastSentCamRotation = FRotator::ZeroRotator;
@@ -237,6 +261,8 @@ private:
 	TArray<FString> LastSentSelection;
 	int32 LastSentFollow = -2;
 	bool bLastSentDiverged = false;
+	ECollabPlayMode LastSentPlayMode = ECollabPlayMode::None;
+	bool bPlayModeSent = false;
 	FString LastSentLevel;
 
 	// Divergence (guest)

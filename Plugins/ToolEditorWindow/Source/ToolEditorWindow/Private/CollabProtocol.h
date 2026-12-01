@@ -14,8 +14,9 @@ class FJsonValue;
  *   welcome  host  -> guest  { version, id, edits, peers: [{ id, name, level }] }
  *   reject   host  -> guest  { reason, kind: "version" | "code" | "full" }
  *   roster   host  -> all    { peers: [...] }
- *   state    both            { from, cam?: { loc, rot, fov }, sel?: [paths], follow?, div? }
+ *   state    both            { from, cam?: { loc, rot, fov }, sel?: [paths], follow?, div?, play?: 0 none / 1 PIE / 2 simulate }
  *   edit     both            { from, ops: [...] }   see FCollabLevelSync
+ *   avatar   both            { from, mesh, mats, xf, n, scaled, pose }   while playing, see CollabAvatar.h
  *   fp       host  -> all    { hash, count }        level fingerprint
  *   resync_request guest -> host { actors: { path: hash } }
  *   resync   host  -> guest  { ops: [...] }

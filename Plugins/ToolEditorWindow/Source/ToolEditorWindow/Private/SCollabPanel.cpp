@@ -370,6 +370,14 @@ TSharedRef<SWidget> SCollabPanel::MakeParticipantRow(const FCollabParticipantInf
 				{
 					Text = FText::Format(LOCTEXT("TheirLevelDiffers", "{0} · their level differs"), Text);
 				}
+				if (Current->PlayMode == ECollabPlayMode::PlayInEditor)
+				{
+					Text = FText::Format(LOCTEXT("InPie", "{0} · ▶ in Play (PIE)"), Text);
+				}
+				else if (Current->PlayMode == ECollabPlayMode::Simulate)
+				{
+					Text = FText::Format(LOCTEXT("InSimulate", "{0} · ▶ simulating"), Text);
+				}
 				return Text;
 			})
 		]

@@ -4,10 +4,13 @@
 
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
+#include "CollabAvatar.h"
 #include "CollabConnection.h"
 #include "CollabProtocol.h"
 #include "CollabSettings.h"
+#include "Camera/PlayerCameraManager.h"
 #include "Components/LineBatchComponent.h"
+#include "GameFramework/PlayerController.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Dom/JsonObject.h"
@@ -39,6 +42,8 @@ namespace
 	constexpr double FingerprintInterval = 3.0;
 	/** Fingerprints must differ this many times in a row: edits in flight make them differ briefly. */
 	constexpr int32 MismatchesBeforeWarning = 2;
+	/** A link with more than this waiting doesn't get the next avatar pose: it would only arrive late. */
+	constexpr int32 MaxPendingForAvatar = 256 * 1024;
 	/** Edit messages are split so none gets near the size limit. */
 	constexpr int32 OpsChunkBytes = 2 * 1024 * 1024;
 
@@ -358,6 +363,8 @@ void FCollabSession::Tick(float DeltaTime)
 	if (IsInSession())
 	{
 		SendLocalState(Now);
+		SendLocalAvatar(Now);
+		TickAvatars(DeltaTime, Now);
 		FollowTick(DeltaTime);
 		UpdateLabels();
 	}
@@ -614,6 +621,22 @@ void FCollabSession::SendToGuests(const TSharedRef<FJsonObject>& Message, int32 
 	}
 }
 
+void FCollabSession::SendToGuestsIfKeepingUp(const TSharedRef<FJsonObject>& Message, int32 ExceptId)
+{
+	FString Json;
+	for (FGuestLink& Link : Guests)
+	{
+		if (Link.Id != INDEX_NONE && Link.Id != ExceptId && Link.Connection->GetPendingBytes() <= MaxPendingForAvatar)
+		{
+			if (Json.IsEmpty())
+			{
+				Json = CollabProtocol::ToJsonString(Message);
+			}
+			Link.Connection->Send(Json);
+		}
+	}
+}
+
 void FCollabSession::SendOps(const TCHAR* Type, const TArray<TSharedPtr<FJsonValue>>& Ops, FGuestLink* OnlyTo)
 {
 	int32 Start = 0;
@@ -837,6 +860,11 @@ void FCollabSession::HandleGuestMessage(int32 LinkIndex, const FString& Json)
 		ApplyState(*Participant, *Message);
 		SendToGuests(Message.ToSharedRef(), GuestId);
 	}
+	else if (Type == TEXT("avatar"))
+	{
+		ApplyAvatar(*Participant, *Message);
+		SendToGuestsIfKeepingUp(Message.ToSharedRef(), GuestId);
+	}
 	else if (Type == TEXT("edit"))
 	{
 		if (bSyncEdits)
@@ -952,6 +980,16 @@ void FCollabSession::HandleHostMessage(const FString& Json)
 		{
 			Participant->LastHeard = FPlatformTime::Seconds();
 			ApplyState(*Participant, *Message);
+		}
+	}
+	else if (Type == TEXT("avatar"))
+	{
+		// From == LocalId can't happen (the host never echoes), but never draw ourselves
+		FParticipant* Participant = From != LocalId ? Participants.Find(From) : nullptr;
+		if (Participant)
+		{
+			Participant->LastHeard = FPlatformTime::Seconds();
+			ApplyAvatar(*Participant, *Message);
 		}
 	}
 	else if (Type == TEXT("edit"))
@@ -1160,6 +1198,24 @@ void FCollabSession::ApplyState(FParticipant& Participant, const FJsonObject& Me
 		Participant.FollowingId = Following;
 	}
 	Message.TryGetBoolField(TEXT("div"), Participant.bDiverged);
+	int32 Play = 0;
+	if (Message.TryGetNumberField(TEXT("play"), Play))
+	{
+		const ECollabPlayMode PlayMode = static_cast<ECollabPlayMode>(FMath::Clamp(Play, 0, 2));
+		if (PlayMode != Participant.PlayMode)
+		{
+			Participant.PlayMode = PlayMode;
+			if (PlayMode == ECollabPlayMode::None)
+			{
+				// Their playtest is over: the ghost goes right away
+				Participant.Avatar.Reset();
+			}
+			if (UTextRenderComponent* Label = Participant.Label.Get())
+			{
+				Label->SetText(MakeLabelText(Participant));
+			}
+		}
+	}
 	FString Level;
 	if (Message.TryGetStringField(TEXT("level"), Level))
 	{
@@ -1218,6 +1274,7 @@ TSharedRef<FJsonObject> FCollabSession::MakeFullState(const FParticipant& Partic
 	State->SetArrayField(TEXT("sel"), Selection);
 	State->SetNumberField(TEXT("follow"), Participant.FollowingId);
 	State->SetStringField(TEXT("level"), Participant.Level);
+	State->SetNumberField(TEXT("play"), static_cast<int32>(Participant.PlayMode));
 	return State;
 }
 
@@ -1228,6 +1285,7 @@ void FCollabSession::ResetLocalSendState()
 	LastSentSelection.Reset();
 	LastSentFollow = -2;
 	bLastSentDiverged = false;
+	bPlayModeSent = false;
 	LastSentLevel.Reset();
 	LastSendTime = 0.0;
 	LastHeartbeatTime = 0.0;
@@ -1319,6 +1377,13 @@ void FCollabSession::SendLocalState(double Now)
 		bLastSentDiverged = bDiverged;
 		bChanged = true;
 	}
+	const ECollabPlayMode PlayMode = GetLocalPlayMode();
+	if (!bPlayModeSent || PlayMode != LastSentPlayMode)
+	{
+		State->SetNumberField(TEXT("play"), static_cast<int32>(PlayMode));
+		LastSentPlayMode = PlayMode;
+		bPlayModeSent = bChanged = true;
+	}
 	const FString Level = GetLocalLevelName();
 	if (Level != LastSentLevel)
 	{
@@ -1352,6 +1417,7 @@ TArray<FCollabParticipantInfo> FCollabSession::GetParticipants() const
 		Info.bOnOtherLevel = !Participant.Level.IsEmpty() && Participant.Level != LocalLevel;
 		Info.bDiverged = Participant.bDiverged;
 		Info.bHasCamera = Participant.bHasCamera;
+		Info.PlayMode = Participant.PlayMode;
 	}
 	Infos.Sort([](const FCollabParticipantInfo& A, const FCollabParticipantInfo& B) { return A.Id < B.Id; });
 	return Infos;
@@ -1537,7 +1603,7 @@ void FCollabSession::UpdateCameraActor(FParticipant& Participant, UWorld* World)
 		Label->SetUsingAbsoluteLocation(true);
 		Label->SetUsingAbsoluteRotation(true);
 		Label->SetUsingAbsoluteScale(true);
-		Label->SetText(FText::FromString(Participant.Name));
+		Label->SetText(MakeLabelText(Participant));
 		Label->SetTextRenderColor(GetParticipantColor(Participant.Id).ToFColor(true));
 		Label->SetHorizontalAlignment(EHTA_Center);
 		Label->SetVerticalAlignment(EVRTA_TextBottom);
@@ -1574,6 +1640,7 @@ void FCollabSession::DestroyParticipantVisuals(FParticipant& Participant)
 	Participant.Label.Reset();
 	Participant.Material.Reset();
 	Participant.bCameraSpawned = false;
+	Participant.Avatar.Reset();
 
 	if (UWorld* World = DrawnWorld.Get())
 	{
@@ -1653,6 +1720,108 @@ void FCollabSession::ClearHighlights()
 	AppliedHighlights.Reset();
 }
 
+void FCollabSession::SendLocalAvatar(double Now)
+{
+	if (Now - LastAvatarSendTime < CollabAvatar::SendInterval || GetLocalPlayMode() != ECollabPlayMode::PlayInEditor)
+	{
+		return;
+	}
+	const bool bHasRecipients = Phase == EPhase::Joined || Guests.ContainsByPredicate([](const FGuestLink& Link) { return Link.Id != INDEX_NONE; });
+	if (!bHasRecipients)
+	{
+		return;
+	}
+	LastAvatarSendTime = Now;
+
+	const TSharedRef<FJsonObject> Avatar = CollabProtocol::MakeMessage(TEXT("avatar"));
+	if (!CollabAvatar::CaptureLocal(*Avatar))
+	{
+		return;
+	}
+	Avatar->SetNumberField(TEXT("from"), LocalId);
+	if (Phase == EPhase::Hosting)
+	{
+		SendToGuestsIfKeepingUp(Avatar);
+	}
+	else if (HostLink && HostLink->GetPendingBytes() <= MaxPendingForAvatar)
+	{
+		SendToHost(Avatar);
+	}
+}
+
+void FCollabSession::ApplyAvatar(FParticipant& Participant, const FJsonObject& Message)
+{
+	if (Participant.PlayMode == ECollabPlayMode::None)
+	{
+		// A pose that crossed the "stopped playing" state: don't bring the ghost back
+		return;
+	}
+	if (!Participant.Avatar)
+	{
+		Participant.Avatar = MakeShared<FCollabAvatar>();
+	}
+	// We play too: the ghost goes into our game, so both players see each other there (it moves worlds when PIE starts or stops)
+	UWorld* World = GEditor && GEditor->PlayWorld ? GEditor->PlayWorld.Get() : GetEditorWorld();
+	if (!Participant.Avatar->Apply(Message, World, Participant.Name, GetParticipantColor(Participant.Id), FPlatformTime::Seconds()))
+	{
+		UE_LOG(LogCollab, Verbose, TEXT("Ignored an invalid playtest pose from %s"), *Participant.Name);
+	}
+}
+
+void FCollabSession::TickAvatars(float DeltaTime, double Now)
+{
+	// Names face whatever we're looking through: our game camera while playing, else the editor viewport
+	bool bHasView = false;
+	FVector ViewLocation = FVector::ZeroVector;
+	const APlayerController* Player = GEditor && GEditor->PlayWorld ? GEditor->PlayWorld->GetFirstPlayerController() : nullptr;
+	if (Player && Player->PlayerCameraManager)
+	{
+		ViewLocation = Player->PlayerCameraManager->GetCameraLocation();
+		bHasView = true;
+	}
+	else if (const FLevelEditorViewportClient* Client = GetActiveViewportClient())
+	{
+		ViewLocation = Client->GetViewLocation();
+		bHasView = true;
+	}
+	for (TPair<int32, FParticipant>& Entry : Participants)
+	{
+		TSharedPtr<FCollabAvatar>& Avatar = Entry.Value.Avatar;
+		if (!Avatar)
+		{
+			continue;
+		}
+		if (Avatar->IsTimedOut(Now))
+		{
+			Avatar.Reset();
+			continue;
+		}
+		Avatar->Tick(DeltaTime, bHasView ? &ViewLocation : nullptr);
+	}
+}
+
+ECollabPlayMode FCollabSession::GetLocalPlayMode()
+{
+	if (!GEditor || (!GEditor->PlayWorld && !GEditor->IsPlaySessionInProgress()))
+	{
+		return ECollabPlayMode::None;
+	}
+	return GEditor->IsSimulateInEditorInProgress() ? ECollabPlayMode::Simulate : ECollabPlayMode::PlayInEditor;
+}
+
+FText FCollabSession::MakeLabelText(const FParticipant& Participant)
+{
+	switch (Participant.PlayMode)
+	{
+	case ECollabPlayMode::PlayInEditor:
+		return FText::Format(LOCTEXT("LabelPlaying", "{0} (playing)"), FText::FromString(Participant.Name));
+	case ECollabPlayMode::Simulate:
+		return FText::Format(LOCTEXT("LabelSimulating", "{0} (simulating)"), FText::FromString(Participant.Name));
+	default:
+		return FText::FromString(Participant.Name);
+	}
+}
+
 void FCollabSession::UpdateLabels()
 {
 	const FLevelEditorViewportClient* Client = GetActiveViewportClient();
@@ -1685,6 +1854,17 @@ void FCollabSession::UpdateLabels()
 
 void FCollabSession::OnWorldCleanup(UWorld* World, bool bSessionEnded, bool bCleanupResources)
 {
+	// Ghosts living in that world go with it
+	for (TPair<int32, FParticipant>& Entry : Participants)
+	{
+		const TSharedPtr<FCollabAvatar>& Avatar = Entry.Value.Avatar;
+		if (Avatar && (!Avatar->GetActor() || Avatar->GetActor()->GetWorld() == World))
+		{
+			Avatar->Forget();
+			Entry.Value.Avatar.Reset();
+		}
+	}
+
 	// The level is closing and takes its actors with it: forget ours, they're recreated in the next level
 	if (World && World == DrawnWorld.Get())
 	{
