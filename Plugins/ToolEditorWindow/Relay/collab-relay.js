@@ -1,22 +1,4 @@
 #!/usr/bin/env node
-// Collab Presence relay: lets two editors meet over the internet without opening any port on their side.
-//
-// Every editor connects OUT to the relay, so NAT and firewalls don't matter. The relay never reads the
-// session traffic, it only pairs sockets by session code and copies bytes both ways.
-//
-// Each connection starts with one frame, same framing as the plugin ([uint32 LE length][UTF-8 JSON]):
-//
-//   {"type":"relay_host","code":C,"version":1}    host control link. Relay answers relay_ok or reject.
-//                                                  Then, per guest: {"type":"relay_guest","ticket":T}
-//                                                  Pings both ways: {"type":"relay_ping"}
-//   {"type":"relay_join","code":C}                guest. If no host has this code: reject, close.
-//                                                  Otherwise held until the host's accept, then piped.
-//   {"type":"relay_accept","code":C,"ticket":T}   host, one new link per guest. Piped to that guest.
-//
-// After pairing, the guest's own hello/welcome flow runs end to end through the pipe, unchanged.
-//
-// Usage: node collab-relay.js [--port 7780] [--host 0.0.0.0]
-
 'use strict';
 
 const net = require('net');
@@ -33,19 +15,18 @@ const HOST = arg('--host', process.env.COLLAB_RELAY_HOST || '0.0.0.0');
 const QUIET = args.includes('--quiet');
 
 const RELAY_VERSION = 1;
-const MAX_HANDSHAKE_BYTES = 4096;		// the first frame is tiny
-const HANDSHAKE_TIMEOUT_MS = 10_000;	// to send the first frame
-const PAIR_TIMEOUT_MS = 10_000;			// for the host to answer a guest
-const HOST_IDLE_TIMEOUT_MS = 60_000;	// control link silent this long = gone (host pings every 10 s)
-const MAX_PENDING_BYTES = 1 << 20;		// guest data held before pairing (its hello)
+const MAX_HANDSHAKE_BYTES = 4096;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const PAIR_TIMEOUT_MS = 10_000;
+const HOST_IDLE_TIMEOUT_MS = 60_000;
+const MAX_PENDING_BYTES = 1 << 20;
 const MAX_SESSIONS = 500;
-const MAX_GUESTS_PER_SESSION = 7;		// plugin limit: 8 participants
+const MAX_GUESTS_PER_SESSION = 7;
 const MAX_CONNECTIONS_PER_IP = 32;
 const CODE_RE = /^[A-Z0-9]{4,32}$/;
 
 const log = (...m) => { if (!QUIET) console.log(new Date().toISOString(), ...m); };
 
-/** code -> { control: Socket, guests: Map<ticket, { socket, pending: Buffer[], timer }>, paired: number } */
 const sessions = new Map();
 const perIp = new Map();
 
@@ -56,7 +37,6 @@ function frame(obj) {
 	return Buffer.concat([head, body]);
 }
 
-/** Pops one frame; null if incomplete, throws if invalid. */
 function popFrame(state) {
 	if (state.buf.length < 4) return null;
 	const len = state.buf.readUInt32LE(0);
@@ -69,7 +49,6 @@ function popFrame(state) {
 	return msg;
 }
 
-/** Sends a plugin "reject" (the guest shows its reason) and closes gracefully. */
 function reject(socket, reason, kind = 'relay') {
 	if (!socket.destroyed) {
 		socket.end(frame({ type: 'reject', source: 'relay', kind, reason }));
@@ -95,7 +74,6 @@ function handleHost(socket, msg, state) {
 	socket.write(frame({ type: 'relay_ok', version: RELAY_VERSION }));
 	log(`session ${code} opened by ${state.ip} (${sessions.size} open)`);
 
-	// Control link after registration: only pings
 	const onControlData = () => {
 		try {
 			let m;
@@ -126,11 +104,10 @@ function handleJoin(socket, msg, state) {
 	if (session.guests.size + session.paired >= MAX_GUESTS_PER_SESSION) return reject(socket, 'the session is full', 'full');
 
 	const ticket = crypto.randomBytes(16).toString('hex');
-	// Whatever the guest already sent after its join frame (its hello) waits for the pairing
 	const guest = { socket, state, pending: state.buf.length ? [state.buf] : [], pendingBytes: state.buf.length, timer: null };
 	state.buf = Buffer.alloc(0);
 	state.role = 'guest';
-	socket.setTimeout(0);	// the pairing timer below takes over
+	socket.setTimeout(0);
 	state.onData = (chunk) => {
 		guest.pendingBytes += chunk.length;
 		if (guest.pendingBytes > MAX_PENDING_BYTES) return socket.destroy();
@@ -164,14 +141,12 @@ function handleAccept(socket, msg, state) {
 
 	const g = guest.socket;
 	const h = socket;
-	// Guest bytes held so far, then whatever the host side already sent after its accept frame
 	g.removeAllListeners('data');
 	h.removeAllListeners('data');
 	for (const chunk of guest.pending) h.write(chunk);
 	if (state.buf.length) g.write(state.buf);
 	state.buf = Buffer.alloc(0);
 
-	// Half-close aware: the plugin closes gracefully (shutdown write, drain), keep that working end to end
 	g.pipe(h);
 	h.pipe(g);
 	g.setTimeout(0);
@@ -204,7 +179,6 @@ const server = net.createServer({ allowHalfOpen: true }, (socket) => {
 	socket.setKeepAlive(true, 30_000);
 	socket.setTimeout(HANDSHAKE_TIMEOUT_MS);
 	socket.on('timeout', () => socket.destroy());
-	// A peer that half-closes before being paired is done
 	socket.on('end', () => { if (state.role !== 'pipe') socket.end(); });
 
 	const state = { ip, buf: Buffer.alloc(0), role: null, onData: null };
@@ -223,7 +197,6 @@ const server = net.createServer({ allowHalfOpen: true }, (socket) => {
 		else if (msg.type === 'relay_join') handleJoin(socket, msg, state);
 		else if (msg.type === 'relay_accept') handleAccept(socket, msg, state);
 		else reject(socket, 'this address is a Collab Presence relay: use a udcollab://relay@... link');
-		// Host frames that came in the same packet as relay_host
 		if (state.role === 'host' && state.buf.length) state.onData(Buffer.alloc(0));
 	};
 	socket.on('data', (chunk) => {

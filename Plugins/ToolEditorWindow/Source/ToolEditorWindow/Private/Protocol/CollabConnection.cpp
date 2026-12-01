@@ -1,14 +1,12 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
+#include "Protocol/CollabConnection.h"
 
-#include "CollabConnection.h"
-
-#include "CollabBusMessage.h"
-#include "CollabProtocol.h"
-#include "Dom/JsonObject.h"
 #include "Common/TcpSocketBuilder.h"
+#include "Dom/JsonObject.h"
 #include "Interfaces/IPv4/IPv4Endpoint.h"
 #include "MessageEndpoint.h"
 #include "MessageEndpointBuilder.h"
+#include "Protocol/CollabBusMessage.h"
+#include "Protocol/CollabProtocol.h"
 #include "Sockets.h"
 #include "SocketSubsystem.h"
 
@@ -18,6 +16,11 @@ DEFINE_LOG_CATEGORY_STATIC(LogCollabNet, Log, All);
 
 namespace
 {
+	constexpr int32 MaxPendingOutput = 32 * 1024 * 1024;
+	constexpr double RelayRegisterTimeout = 8.0;
+	constexpr double RelayPingInterval = 10.0;
+	constexpr double RelayTimeout = 35.0;
+
 	ISocketSubsystem* GetSocketSubsystem()
 	{
 		return ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
@@ -33,16 +36,25 @@ namespace
 		}
 	}
 
-	constexpr double RelayRegisterTimeout = 8.0;
-	constexpr double RelayPingInterval = 10.0;
-	constexpr double RelayTimeout = 35.0;
-
-	/** Above this much unsent data the peer isn't reading anymore: drop it instead of growing forever. */
-	constexpr int32 MaxPendingOutput = 32 * 1024 * 1024;
+	FSocket* StartConnect(const FInternetAddr& Address)
+	{
+		FSocket* Socket = GetSocketSubsystem()->CreateSocket(NAME_Stream, TEXT("CollabClient"), FNetworkProtocolTypes::IPv4);
+		if (Socket)
+		{
+			Socket->SetNonBlocking(true);
+			if (!Socket->Connect(Address))
+			{
+				DestroySocket(Socket);
+			}
+		}
+		return Socket;
+	}
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// TCP
+void FCollabConnection::SendMessage(const TSharedRef<FJsonObject>& Message)
+{
+	Send(CollabProtocol::ToJsonString(Message));
+}
 
 FCollabTcpConnection::FCollabTcpConnection(FSocket* InSocket, bool bInConnecting, FString InDescription)
 	: Socket(InSocket)
@@ -57,7 +69,6 @@ FCollabTcpConnection::~FCollabTcpConnection()
 {
 	if (Socket && !bConnecting)
 	{
-		// Best effort: a "bye" queued just before closing should still leave
 		Flush();
 	}
 	DestroySocket(Socket);
@@ -65,17 +76,9 @@ FCollabTcpConnection::~FCollabTcpConnection()
 
 TUniquePtr<FCollabTcpConnection> FCollabTcpConnection::ConnectTo(const FIPv4Endpoint& Endpoint, FText& OutError)
 {
-	FSocket* Socket = GetSocketSubsystem()->CreateSocket(NAME_Stream, TEXT("CollabClient"), FNetworkProtocolTypes::IPv4);
+	FSocket* Socket = StartConnect(*Endpoint.ToInternetAddr());
 	if (!Socket)
 	{
-		OutError = LOCTEXT("SocketFailed", "Could not create a network socket.");
-		return nullptr;
-	}
-
-	Socket->SetNonBlocking(true);
-	if (!Socket->Connect(*Endpoint.ToInternetAddr()))
-	{
-		DestroySocket(Socket);
 		OutError = FText::Format(LOCTEXT("ConnectFailed", "Could not reach {0}."), FText::FromString(Endpoint.ToString()));
 		return nullptr;
 	}
@@ -93,7 +96,6 @@ TUniquePtr<FCollabTcpConnection> FCollabTcpConnection::ConnectTo(const FString& 
 	TUniquePtr<FCollabTcpConnection> Connection(new FCollabTcpConnection(FString::Printf(TEXT("%s:%d"), *Host, Port)));
 	Connection->Resolve = MakeShared<FResolveState, ESPMode::ThreadSafe>();
 	Connection->ResolvePort = Port;
-	// The callback holds the state, not the connection: it may finish after the connection is gone
 	GetSocketSubsystem()->GetAddressInfoAsync([State = Connection->Resolve](FAddressInfoResult Result)
 	{
 		FScopeLock Guard(&State->Lock);
@@ -125,19 +127,14 @@ bool FCollabTcpConnection::UpdateResolve()
 		return false;
 	}
 
-	Socket = GetSocketSubsystem()->CreateSocket(NAME_Stream, TEXT("CollabClient"), FNetworkProtocolTypes::IPv4);
+	Address->SetPort(ResolvePort);
+	UE_LOG(LogCollabNet, Log, TEXT("%s is %s"), *Description, *Address->ToString(true));
+	Socket = StartConnect(*Address);
 	if (!Socket)
 	{
 		return false;
 	}
-	Socket->SetNonBlocking(true);
 	Socket->SetNoDelay(true);
-	Address->SetPort(ResolvePort);
-	UE_LOG(LogCollabNet, Log, TEXT("%s is %s"), *Description, *Address->ToString(true));
-	if (!Socket->Connect(*Address))
-	{
-		return false;
-	}
 	bConnecting = true;
 	return true;
 }
@@ -151,7 +148,6 @@ bool FCollabTcpConnection::Update(TArray<FString>& OutMessages)
 {
 	if (Resolve.IsValid() && (!UpdateResolve() || Resolve.IsValid()))
 	{
-		// Failed, or still resolving (messages queue up meanwhile)
 		return Resolve.IsValid();
 	}
 	if (!Socket)
@@ -165,7 +161,6 @@ bool FCollabTcpConnection::Update(TArray<FString>& OutMessages)
 		{
 			return false;
 		}
-		// A non-blocking connect is done once the socket becomes writable
 		if (!Socket->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::Zero()))
 		{
 			return true;
@@ -186,7 +181,6 @@ bool FCollabTcpConnection::Update(TArray<FString>& OutMessages)
 
 	if (bClosing)
 	{
-		// Once everything left, tell the peer we're done, then drain until it closes too
 		if (OutBuffer.IsEmpty() && !bShutdownSent)
 		{
 			Socket->Shutdown(ESocketShutdownMode::Write);
@@ -205,7 +199,6 @@ bool FCollabTcpConnection::Flush()
 		int32 BytesSent = 0;
 		if (!Socket->Send(OutBuffer.GetData(), OutBuffer.Num(), BytesSent))
 		{
-			// Kernel buffer full: try again next tick
 			return GetSocketSubsystem()->GetLastErrorCode() == SE_EWOULDBLOCK;
 		}
 		if (BytesSent <= 0)
@@ -224,7 +217,6 @@ bool FCollabTcpConnection::Receive(TArray<FString>& OutMessages)
 	for (;;)
 	{
 		int32 BytesRead = 0;
-		// False when the peer closed the connection or on a real error; true with 0 bytes when there's nothing yet
 		if (!Socket->Recv(Chunk, sizeof(Chunk), BytesRead))
 		{
 			bPeerOpen = false;
@@ -237,7 +229,6 @@ bool FCollabTcpConnection::Receive(TArray<FString>& OutMessages)
 		InBuffer.Append(Chunk, BytesRead);
 	}
 
-	// Decode what arrived even if the peer just closed: its last words are a "bye" or a "reject"
 	for (;;)
 	{
 		FString Json;
@@ -302,9 +293,6 @@ TUniquePtr<FCollabConnection> FCollabTcpListener::Accept()
 	return MakeUnique<FCollabTcpConnection>(Client, false, PeerAddress->ToString(true));
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Relay
-
 TUniquePtr<FCollabRelayHost> FCollabRelayHost::Connect(const FString& Address, uint16 Port, const FString& SessionCode, FText& OutError)
 {
 	TUniquePtr<FCollabTcpConnection> Control = FCollabTcpConnection::ConnectTo(Address, Port, OutError);
@@ -316,7 +304,7 @@ TUniquePtr<FCollabRelayHost> FCollabRelayHost::Connect(const FString& Address, u
 	const TSharedRef<FJsonObject> Register = CollabProtocol::MakeMessage(TEXT("relay_host"));
 	Register->SetStringField(TEXT("code"), SessionCode);
 	Register->SetNumberField(TEXT("version"), CollabProtocol::RelayVersion);
-	Control->Send(CollabProtocol::ToJsonString(Register));
+	Control->SendMessage(Register);
 
 	TUniquePtr<FCollabRelayHost> Relay(new FCollabRelayHost());
 	Relay->Control = MoveTemp(Control);
@@ -341,7 +329,7 @@ FCollabRelayHost::EState FCollabRelayHost::Update(double Now, TArray<TUniquePtr<
 		return State;
 	}
 
-	const FString RelayName = FString::Printf(TEXT("%s:%d"), *Address, Port);
+	const FString RelayName = Control->Describe();
 	TArray<FString> Messages;
 	const bool bAlive = Control->Update(Messages);
 	if (!Messages.IsEmpty())
@@ -382,7 +370,7 @@ FCollabRelayHost::EState FCollabRelayHost::Update(double Now, TArray<TUniquePtr<
 			const TSharedRef<FJsonObject> Accept = CollabProtocol::MakeMessage(TEXT("relay_accept"));
 			Accept->SetStringField(TEXT("code"), Code);
 			Accept->SetStringField(TEXT("ticket"), Ticket);
-			Link->Send(CollabProtocol::ToJsonString(Accept));
+			Link->SendMessage(Accept);
 			UE_LOG(LogCollabNet, Log, TEXT("Guest arriving through the relay %s"), *RelayName);
 			OutNewGuests.Add(MoveTemp(Link));
 		}
@@ -405,20 +393,16 @@ FCollabRelayHost::EState FCollabRelayHost::Update(double Now, TArray<TUniquePtr<
 	else if (State == EState::Open && Now - LastPing >= RelayPingInterval)
 	{
 		LastPing = Now;
-		Control->Send(CollabProtocol::ToJsonString(CollabProtocol::MakeMessage(TEXT("relay_ping"))));
+		Control->SendMessage(CollabProtocol::MakeMessage(TEXT("relay_ping")));
 	}
 	return State;
 }
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Message Bus
 
 TSharedPtr<FCollabBusHub> FCollabBusHub::Open(const FString& SessionCode, FText& OutError)
 {
 	TSharedPtr<FCollabBusHub> Hub = MakeShareable(new FCollabBusHub());
 	Hub->SessionCode = SessionCode;
 
-	// Raw handler is fine: the hub owns the endpoint, so the endpoint never outlives it
 	Hub->Endpoint = FMessageEndpointBuilder(TEXT("CollabPresence"))
 		.Handling<FCollabBusMessage>(Hub.Get(), &FCollabBusHub::Handle)
 		.WithInbox()
@@ -486,7 +470,6 @@ void FCollabBusHub::SendTo(const FMessageAddress& Address, const FString& Json)
 		FCollabBusMessage* Envelope = FMessageEndpoint::MakeMessage<FCollabBusMessage>();
 		Envelope->SessionCode = SessionCode;
 		Envelope->Json = Json;
-		// Reliable: a lost edit would silently make the levels diverge
 		Endpoint->Send(Envelope, FCollabBusMessage::StaticStruct(), EMessageFlags::Reliable, nullptr, TArray<FMessageAddress>{ Address }, FTimespan::Zero(), FDateTime::MaxValue());
 	}
 }

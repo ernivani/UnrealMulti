@@ -1,6 +1,4 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
-
-#include "CollabSettings.h"
+#include "UI/CollabSettings.h"
 
 UCollabSettings::UCollabSettings()
 {
@@ -10,5 +8,5 @@ UCollabSettings::UCollabSettings()
 FString UCollabSettings::GetEffectiveName() const
 {
 	const FString Name = DisplayName.TrimStartAndEnd();
-	return Name.IsEmpty() ? FString(FPlatformProcess::UserName()) : Name.Left(32);
+	return Name.IsEmpty() ? FString(FPlatformProcess::UserName()) : Name.Left(MaxNameLength);
 }

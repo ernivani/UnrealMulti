@@ -1,9 +1,6 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
-
-#include "CollabLevelSync.h"
+#include "Session/CollabLevelSync.h"
 
 #include "ActorEditorUtils.h"
-#include "CollabProtocol.h"
 #include "Components/ActorComponent.h"
 #include "Dom/JsonObject.h"
 #include "Editor.h"
@@ -15,6 +12,7 @@
 #include "GameFramework/WorldSettings.h"
 #include "Misc/OutputDeviceNull.h"
 #include "Misc/TransactionObjectEvent.h"
+#include "Protocol/CollabProtocol.h"
 #include "ScopedTransaction.h"
 #include "UnrealEdGlobals.h"
 
@@ -26,7 +24,6 @@ namespace
 {
 	constexpr double MoveTolerance = 0.01;
 
-	/** Spawns bigger than this (landscapes, huge BSP...) aren't sent; the peer is told instead. */
 	constexpr int32 MaxSpawnTextLength = CollabProtocol::MaxMessageSize / 4;
 
 	AActor* GetOwningActor(UObject* Object)
@@ -52,14 +49,13 @@ namespace
 		FQuat Rotation = Transform.GetRotation();
 		if (Rotation.W < 0.0)
 		{
-			// q and -q are the same rotation
 			Rotation = FQuat(-Rotation.X, -Rotation.Y, -Rotation.Z, -Rotation.W);
 		}
 
 		uint32 Hash = GetTypeHash(Actor->GetClass()->GetPathName());
 		for (const double Value : { Location.X, Location.Y, Location.Z })
 		{
-			Hash = HashCombine(Hash, GetTypeHash(Quantize(Value, 10.0)));	// 1 mm
+			Hash = HashCombine(Hash, GetTypeHash(Quantize(Value, 10.0)));
 		}
 		for (const double Value : { Rotation.X, Rotation.Y, Rotation.Z, Rotation.W })
 		{
@@ -70,6 +66,57 @@ namespace
 			Hash = HashCombine(Hash, GetTypeHash(Quantize(Value, 1.0e3)));
 		}
 		return Hash;
+	}
+
+	TSharedRef<FJsonObject> MakeOp(const TCHAR* Type, const FString& Path)
+	{
+		const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
+		Op->SetStringField(TEXT("op"), Type);
+		Op->SetStringField(TEXT("path"), Path);
+		return Op;
+	}
+
+	TSharedPtr<FJsonValue> AsValue(const TSharedRef<FJsonObject>& Op)
+	{
+		return MakeShared<FJsonValueObject>(Op);
+	}
+
+	bool ImportPropertyText(UObject* Object, FProperty* Property, const FString& Text)
+	{
+		FOutputDeviceNull IgnoredErrors;
+		Object->PreEditChange(Property);
+		const bool bImported = Property->ImportText_InContainer(*Text, Object, Object, PPF_None, &IgnoredErrors) != nullptr;
+		FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
+		Object->PostEditChangeProperty(ChangedEvent);
+		return bImported;
+	}
+
+	ULevel* FindPlayLevel(const ULevel* EditorLevel)
+	{
+		UWorld* PlayWorld = GEditor ? GEditor->PlayWorld.Get() : nullptr;
+		if (!PlayWorld || !EditorLevel)
+		{
+			return nullptr;
+		}
+		const FString EditorPackage = EditorLevel->GetOutermost()->GetName();
+		for (ULevel* Level : PlayWorld->GetLevels())
+		{
+			if (Level && UWorld::RemovePIEPrefix(Level->GetOutermost()->GetName()) == EditorPackage)
+			{
+				return Level;
+			}
+		}
+		return nullptr;
+	}
+
+	void SetPlayTransform(AActor* PlayActor, const FTransform& Transform)
+	{
+		USceneComponent* Root = PlayActor->GetRootComponent();
+		if (Root && Root->Mobility != EComponentMobility::Movable)
+		{
+			Root->SetMobility(EComponentMobility::Movable);
+		}
+		PlayActor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
 	}
 
 	template <typename FunctionType>
@@ -128,7 +175,6 @@ bool FCollabLevelSync::IsSyncedActor(const AActor* Actor, const UWorld* World, b
 	{
 		return false;
 	}
-	// Transient covers our own peer cameras and editor previews; they exist on one side only
 	if (Actor->HasAnyFlags(RF_Transient | RF_ClassDefaultObject | RF_ArchetypeObject) || Actor->bIsEditorPreviewActor)
 	{
 		return false;
@@ -164,12 +210,8 @@ UObject* FCollabLevelSync::ResolveSyncedObject(const FString& Path, AActor** Out
 	return Object;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Capture
-
 void FCollabLevelSync::OnObjectTransacted(UObject* Object, const FTransactionObjectEvent& Event)
 {
-	// Snapshots are the intermediate steps of an interactive change: the final event follows
 	if (!bCapturing || bApplying || Event.GetEventType() == ETransactionObjectEventType::Snapshot)
 	{
 		return;
@@ -184,7 +226,6 @@ void FCollabLevelSync::OnObjectTransacted(UObject* Object, const FTransactionObj
 
 	if (Object == Actor && Event.HasPendingKillChange())
 	{
-		// Created, deleted, or brought back by undo/redo
 		if (IsValid(Actor))
 		{
 			PendingDeletes.Remove(ActorPath);
@@ -200,7 +241,6 @@ void FCollabLevelSync::OnObjectTransacted(UObject* Object, const FTransactionObj
 
 	if (Object != Actor && (Event.HasPendingKillChange() || Event.HasOuterChange()))
 	{
-		// A component was added or removed: resend the whole actor
 		PendingSpawns.Add(ActorPath, Actor);
 		return;
 	}
@@ -213,7 +253,6 @@ void FCollabLevelSync::OnObjectTransacted(UObject* Object, const FTransactionObj
 	}
 	else if (Event.HasNonPropertyChanges())
 	{
-		// Geometry, custom serialized data...: only a full copy carries it
 		PendingSpawns.Add(ActorPath, Actor);
 	}
 }
@@ -243,11 +282,9 @@ void FCollabLevelSync::PollSelectedActors(const TArray<AActor*>& SelectedActors)
 		else if (!Known->Equals(Current, MoveTolerance))
 		{
 			*Known = Current;
-			const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
-			Op->SetStringField(TEXT("op"), TEXT("move"));
-			Op->SetStringField(TEXT("path"), Path);
+			const TSharedRef<FJsonObject> Op = MakeOp(TEXT("move"), Path);
 			CollabProtocol::WriteTransform(*Op, Current);
-			PendingMoves.Add(MakeShared<FJsonValueObject>(Op));
+			PendingMoves.Add(AsValue(Op));
 		}
 	}
 }
@@ -260,7 +297,6 @@ FString FCollabLevelSync::ExportActor(AActor* Actor)
 		return FString();
 	}
 
-	// CopyActors only copies actors of the current level (and pops a dialog otherwise)
 	ULevel* PreviousLevel = World->GetCurrentLevel();
 	const bool bSwitchLevel = PreviousLevel != Actor->GetLevel();
 	if (bSwitchLevel)
@@ -285,17 +321,13 @@ TSharedPtr<FJsonObject> FCollabLevelSync::MakeSpawnOp(AActor* Actor)
 		return nullptr;
 	}
 
-	const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
-	Op->SetStringField(TEXT("path"), Actor->GetPathName());
-
 	FString Text = ExportActor(Actor);
 	if (Text.IsEmpty() || Text.Len() > MaxSpawnTextLength)
 	{
-		Op->SetStringField(TEXT("op"), TEXT("unsynced"));
-		return Op;
+		return MakeOp(TEXT("unsynced"), Actor->GetPathName());
 	}
 
-	Op->SetStringField(TEXT("op"), TEXT("spawn"));
+	const TSharedRef<FJsonObject> Op = MakeOp(TEXT("spawn"), Actor->GetPathName());
 	Op->SetStringField(TEXT("level"), Actor->GetLevel()->GetPathName());
 	Op->SetStringField(TEXT("name"), Actor->GetFName().ToString());
 	Op->SetStringField(TEXT("t3d"), MoveTemp(Text));
@@ -308,15 +340,11 @@ TArray<TSharedPtr<FJsonValue>> FCollabLevelSync::TakeOps()
 	PendingMoves.Reset();
 	UWorld* World = GetEditorWorld();
 
-	// Actors sent whole (or removed) don't need their property changes on top
 	TSet<FString> WholeActors;
 
 	for (const FString& Path : PendingDeletes)
 	{
-		const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
-		Op->SetStringField(TEXT("op"), TEXT("delete"));
-		Op->SetStringField(TEXT("path"), Path);
-		Ops.Add(MakeShared<FJsonValueObject>(Op));
+		Ops.Add(AsValue(MakeOp(TEXT("delete"), Path)));
 		KnownTransforms.Remove(Path);
 		WholeActors.Add(Path);
 	}
@@ -331,7 +359,7 @@ TArray<TSharedPtr<FJsonValue>> FCollabLevelSync::TakeOps()
 		}
 		if (const TSharedPtr<FJsonObject> Op = MakeSpawnOp(Actor))
 		{
-			Ops.Add(MakeShared<FJsonValueObject>(Op));
+			Ops.Add(AsValue(Op.ToSharedRef()));
 		}
 		RememberTransform(Actor);
 	}
@@ -360,11 +388,9 @@ TArray<TSharedPtr<FJsonValue>> FCollabLevelSync::TakeOps()
 
 		if (Values->Values.Num() > 0)
 		{
-			const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
-			Op->SetStringField(TEXT("op"), TEXT("props"));
-			Op->SetStringField(TEXT("path"), Object->GetPathName());
+			const TSharedRef<FJsonObject> Op = MakeOp(TEXT("props"), Object->GetPathName());
 			Op->SetObjectField(TEXT("props"), Values);
-			Ops.Add(MakeShared<FJsonValueObject>(Op));
+			Ops.Add(AsValue(Op));
 		}
 		RememberTransform(Actor);
 	}
@@ -383,9 +409,6 @@ void FCollabLevelSync::RememberTransform(const AActor* Actor)
 	}
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Apply
-
 FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPtr<FJsonValue>>& Ops, const FString& Author)
 {
 	FApplyResult Result;
@@ -395,10 +418,8 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 		return Result;
 	}
 
-	// Declared before the transaction so it's still set when the transaction ends and fires its events
 	TGuardValue<bool> ApplyingGuard(bApplying, true);
 
-	// Live moves don't deserve an undo entry; anything else does, so a remote change can be undone like a local one
 	const bool bOnlyMoves = Ops.ContainsByPredicate([](const TSharedPtr<FJsonValue>& Value)
 	{
 		const TSharedPtr<FJsonObject>* Op = nullptr;
@@ -454,7 +475,6 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 
 	Transaction.Reset();
 
-	// Outside the transaction: the play world is never part of the undo history
 	for (const TFunction<void()>& Mirror : PlayWorldMirrors)
 	{
 		Mirror();
@@ -466,42 +486,6 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 		GEditor->RedrawLevelEditingViewports(false);
 	}
 	return Result;
-}
-
-namespace
-{
-	ULevel* FindPlayLevel(const ULevel* EditorLevel)
-	{
-		UWorld* PlayWorld = GEditor ? GEditor->PlayWorld.Get() : nullptr;
-		if (!PlayWorld || !EditorLevel)
-		{
-			return nullptr;
-		}
-		// PIE levels are copies of the editor's, in packages renamed with a UEDPIE_N_ prefix
-		const FString EditorPackage = EditorLevel->GetOutermost()->GetName();
-		for (ULevel* Level : PlayWorld->GetLevels())
-		{
-			if (Level && UWorld::RemovePIEPrefix(Level->GetOutermost()->GetName()) == EditorPackage)
-			{
-				return Level;
-			}
-		}
-		return nullptr;
-	}
-}
-
-namespace
-{
-	/** Game worlds refuse to move Static objects, and level objects are Static by default: the game's copy becomes Movable. */
-	void SetPlayTransform(AActor* PlayActor, const FTransform& Transform)
-	{
-		USceneComponent* Root = PlayActor->GetRootComponent();
-		if (Root && Root->Mobility != EComponentMobility::Movable)
-		{
-			Root->SetMobility(EComponentMobility::Movable);
-		}
-		PlayActor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
-	}
 }
 
 AActor* FCollabLevelSync::FindPlayCounterpart(const AActor* EditorActor)
@@ -522,7 +506,6 @@ bool FCollabLevelSync::ApplyMove(const FJsonObject& Op)
 		return false;
 	}
 
-	// Modify() marks the level dirty so the change is saved
 	Actor->Modify();
 	Actor->SetActorTransform(Transform, false, nullptr, ETeleportType::TeleportPhysics);
 	Actor->PostEditMove(true);
@@ -553,8 +536,6 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 		return false;
 	}
 
-	FOutputDeviceNull IgnoredErrors;
-	bool bAnyApplied = false;
 	TArray<TPair<FName, FString>> AppliedValues;
 	for (const auto& Entry : (*Values)->Values)
 	{
@@ -566,12 +547,7 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 		}
 
 		Object->Modify();
-		Object->PreEditChange(Property);
-		const bool bImported = Property->ImportText_InContainer(*Text, Object, Object, PPF_None, &IgnoredErrors) != nullptr;
-		FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
-		Object->PostEditChangeProperty(ChangedEvent);
-		bAnyApplied |= bImported;
-		if (bImported)
+		if (ImportPropertyText(Object, Property, Text))
 		{
 			AppliedValues.Emplace(Property->GetFName(), Text);
 		}
@@ -579,7 +555,6 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 
 	RememberTransform(Actor);
 
-	// Same values on the play world's copy of that object (the actor itself, or one of its components)
 	if (!AppliedValues.IsEmpty() && Actor)
 	{
 		const FString SubPath = Object == Actor ? FString() : Object->GetPathName(Actor);
@@ -591,26 +566,20 @@ bool FCollabLevelSync::ApplyProps(const FJsonObject& Op)
 			{
 				return;
 			}
-			FOutputDeviceNull Errors;
 			for (const TPair<FName, FString>& Value : AppliedValues)
 			{
 				if (FProperty* Property = PlayObject->GetClass()->FindPropertyByName(Value.Key))
 				{
-					// Same path as editing a PIE actor in the Details panel
-					PlayObject->PreEditChange(Property);
-					Property->ImportText_InContainer(*Value.Value, PlayObject, PlayObject, PPF_None, &Errors);
-					FPropertyChangedEvent ChangedEvent(Property, EPropertyChangeType::ValueSet);
-					PlayObject->PostEditChangeProperty(ChangedEvent);
+					ImportPropertyText(PlayObject, Property, Value.Value);
 				}
 			}
 		});
 	}
-	return bAnyApplied;
+	return !AppliedValues.IsEmpty();
 }
 
 void FCollabLevelSync::FreeActorName(ULevel* Level, FName Name)
 {
-	// May be a live actor, or a deleted one still waiting in the undo history
 	UObject* Existing = StaticFindObjectFast(UObject::StaticClass(), Level, Name);
 	if (!Existing)
 	{
@@ -648,7 +617,6 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 		return false;
 	}
 
-	// Same name as on the sender, so every later op finds this actor by path
 	const FName Name(*NameText);
 	FreeActorName(Level, Name);
 
@@ -664,7 +632,6 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 		return false;
 	}
 
-	// One actor per spawn op: anything more in the text isn't ours to create
 	for (int32 Index = 1; Index < Pasted.Num(); ++Index)
 	{
 		World->EditorDestroyActor(Pasted[Index], true);
@@ -677,7 +644,6 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 	}
 	RememberTransform(Actor);
 
-	// A copy in the game too, under the same name so later moves and deletes find it
 	PlayWorldMirrors.Add([EditorActor = TWeakObjectPtr<AActor>(Actor)]()
 	{
 		AActor* Source = EditorActor.Get();
@@ -688,7 +654,6 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 		}
 		if (AActor* Previous = FindObjectFast<AActor>(PlayLevel, Source->GetFName()))
 		{
-			// Replaced: the old one makes room for the new one's name
 			Previous->Rename(nullptr, nullptr, REN_DontCreateRedirectors);
 			Previous->Destroy();
 		}
@@ -701,7 +666,6 @@ bool FCollabLevelSync::ApplySpawn(const FJsonObject& Op)
 		const FTransform Transform = Source->GetActorTransform();
 		if (AActor* Spawned = PlayLevel->OwningWorld->SpawnActor(Source->GetClass(), &Transform, SpawnParameters))
 		{
-			// A Static template doesn't take the spawn transform in a running game
 			SetPlayTransform(Spawned, Transform);
 		}
 	});
@@ -717,7 +681,6 @@ bool FCollabLevelSync::ApplyDelete(const FJsonObject& Op)
 		return false;
 	}
 	KnownTransforms.Remove(Path);
-	// Found before the editor actor is renamed away
 	PlayWorldMirrors.Add([PlayActor = TWeakObjectPtr<AActor>(FindPlayCounterpart(Actor))]()
 	{
 		if (AActor* Gone = PlayActor.Get())
@@ -729,16 +692,12 @@ bool FCollabLevelSync::ApplyDelete(const FJsonObject& Op)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Fingerprint / resync
-
 void FCollabLevelSync::ComputeFingerprint(UWorld* World, uint64& OutHash, int32& OutCount)
 {
 	OutHash = 0;
 	OutCount = 0;
 	ForEachSyncedActor(World, [&OutHash, &OutCount](const AActor* Actor)
 	{
-		// Sum: independent of iteration order
 		OutHash += HashCombine(GetTypeHash(Actor->GetPathName()), HashActorState(Actor));
 		++OutCount;
 	});
@@ -768,7 +727,7 @@ TArray<TSharedPtr<FJsonValue>> FCollabLevelSync::BuildResyncOps(UWorld* World, c
 		{
 			if (const TSharedPtr<FJsonObject> Op = MakeSpawnOp(Actor))
 			{
-				Ops.Add(MakeShared<FJsonValueObject>(Op));
+				Ops.Add(AsValue(Op.ToSharedRef()));
 			}
 		}
 	});
@@ -777,17 +736,11 @@ TArray<TSharedPtr<FJsonValue>> FCollabLevelSync::BuildResyncOps(UWorld* World, c
 	{
 		if (!HostPaths.Contains(Guest.Key))
 		{
-			const TSharedRef<FJsonObject> Op = MakeShared<FJsonObject>();
-			Op->SetStringField(TEXT("op"), TEXT("delete"));
-			Op->SetStringField(TEXT("path"), Guest.Key);
-			Ops.Add(MakeShared<FJsonValueObject>(Op));
+			Ops.Add(AsValue(MakeOp(TEXT("delete"), Guest.Key)));
 		}
 	}
 	return Ops;
 }
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Save lock
 
 void FCollabLevelSync::LockSaving(UWorld* World)
 {
@@ -809,7 +762,6 @@ void FCollabLevelSync::LockSaving(UWorld* World)
 		LockedPackagePrefixes.Add(FExternalPackageHelper::GetExternalObjectsPath(PackageName));
 	}
 
-	// Chain with the editor's own check, like Multi-User does
 	PreviousSaveCheck = FCoreUObjectDelegates::IsPackageOKToSaveDelegate;
 	FCoreUObjectDelegates::IsPackageOKToSaveDelegate.BindRaw(this, &FCollabLevelSync::CanSavePackage);
 }

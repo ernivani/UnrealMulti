@@ -1,6 +1,4 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
-
-#include "CollabProtocol.h"
+#include "Protocol/CollabProtocol.h"
 
 #include "Dom/JsonObject.h"
 #include "Interfaces/IPv4/IPv4Endpoint.h"
@@ -77,11 +75,11 @@ namespace CollabProtocol
 
 		if (AddressPart.Equals(BusHost, ESearchCase::IgnoreCase))
 		{
-			OutLink.bMessageBus = true;
+			OutLink.Transport = ECollabTransport::MessageBus;
 			return true;
 		}
 
-		OutLink.bRelay = AddressPart.RemoveFromStart(RelayPrefix, ESearchCase::IgnoreCase);
+		OutLink.Transport = AddressPart.RemoveFromStart(RelayPrefix, ESearchCase::IgnoreCase) ? ECollabTransport::Relay : ECollabTransport::Direct;
 		if (!ParseEndpoint(AddressPart, OutLink.Address, OutLink.Port))
 		{
 			OutError = FText::Format(LOCTEXT("BadAddress", "Invalid address \"{0}\": expected an address and port, like 192.168.1.12:7777."), FText::FromString(AddressPart));
@@ -101,7 +99,6 @@ namespace CollabProtocol
 			return OutPort != 0;
 		}
 
-		// host.name:port: letters, digits, '-' and '.', like DNS allows
 		FString Host;
 		FString PortText;
 		int32 Port = 0;
@@ -118,7 +115,6 @@ namespace CollabProtocol
 				return false;
 			}
 		}
-		// All digits and dots but not a valid IPv4 (e.g. 999.1.1.1): a typo, not a name
 		if (Host.Replace(TEXT("."), TEXT("")).IsNumeric())
 		{
 			return false;
@@ -130,16 +126,19 @@ namespace CollabProtocol
 
 	FString MakeInviteLink(const FInviteLink& Link)
 	{
-		if (Link.bMessageBus)
+		switch (Link.Transport)
 		{
+		case ECollabTransport::MessageBus:
 			return FString::Printf(TEXT("%s%s/%s"), LinkScheme, BusHost, *Link.Code);
+		case ECollabTransport::Relay:
+			return FString::Printf(TEXT("%s%s%s:%d/%s"), LinkScheme, RelayPrefix, *Link.Address, Link.Port, *Link.Code);
+		default:
+			return FString::Printf(TEXT("%s%s:%d/%s"), LinkScheme, *Link.Address, Link.Port, *Link.Code);
 		}
-		return FString::Printf(TEXT("%s%s%s:%d/%s"), LinkScheme, Link.bRelay ? RelayPrefix : TEXT(""), *Link.Address, Link.Port, *Link.Code);
 	}
 
 	FString GenerateSessionCode()
 	{
-		// FGuid comes from the OS random source (getrandom / CoCreateGuid)
 		const FGuid Random = FGuid::NewGuid();
 		uint64 Bits = (static_cast<uint64>(Random.A) << 32) ^ Random.B ^ (static_cast<uint64>(Random.C) << 16) ^ Random.D;
 		constexpr int32 AlphabetSize = UE_ARRAY_COUNT(CodeAlphabet) - 1;
@@ -226,6 +225,36 @@ namespace CollabProtocol
 	TArray<TSharedPtr<FJsonValue>> ToJson(const FRotator& Rotator)
 	{
 		return { MakeShared<FJsonValueNumber>(Rotator.Pitch), MakeShared<FJsonValueNumber>(Rotator.Yaw), MakeShared<FJsonValueNumber>(Rotator.Roll) };
+	}
+
+	TArray<TSharedPtr<FJsonValue>> ToJson(const TArray<FString>& Strings)
+	{
+		TArray<TSharedPtr<FJsonValue>> Values;
+		Values.Reserve(Strings.Num());
+		for (const FString& String : Strings)
+		{
+			Values.Add(MakeShared<FJsonValueString>(String));
+		}
+		return Values;
+	}
+
+	bool ReadStrings(const FJsonObject& Object, const TCHAR* Field, TArray<FString>& OutStrings)
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+		if (!Object.TryGetArrayField(Field, Values))
+		{
+			return false;
+		}
+		OutStrings.Reset(Values->Num());
+		for (const TSharedPtr<FJsonValue>& Value : *Values)
+		{
+			FString String;
+			if (Value.IsValid() && Value->TryGetString(String))
+			{
+				OutStrings.Add(MoveTemp(String));
+			}
+		}
+		return true;
 	}
 
 	bool ReadVector(const FJsonObject& Object, const TCHAR* Field, FVector& OutVector)

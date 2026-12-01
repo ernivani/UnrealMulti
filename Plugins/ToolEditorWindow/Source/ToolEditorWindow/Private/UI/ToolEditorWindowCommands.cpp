@@ -1,6 +1,4 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
-
-#include "ToolEditorWindowCommands.h"
+#include "UI/ToolEditorWindowCommands.h"
 
 #define LOCTEXT_NAMESPACE "FToolEditorWindowModule"
 

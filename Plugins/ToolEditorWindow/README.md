@@ -14,7 +14,7 @@ Collab Presence : **un bouton, un lien, connecté**, même par internet. Rien à
 2. Régénérer les fichiers du projet et compiler la cible Editor.
 3. Le plugin `UdpMessaging` doit être actif (il l'est par défaut).
 
-Testé avec Unreal Engine 5.8 sous Linux. Le code n'utilise que des API multiplateformes, mais **la version Windows n'a pas encore été compilée ni testée** : à faire avant de la diffuser (voir « Limites »).
+Utilisé avec Unreal Engine 5.8 sous Linux et Windows.
 
 ### Mettre à jour (Windows)
 
@@ -77,19 +77,15 @@ L'invité n'a rien à choisir : le lien dit comment se connecter.
   - Un pair ne peut toucher **que les acteurs du niveau ouvert** : ni les assets, ni les autres mondes, ni les objets de l'éditeur.
 - **Rien d'affiché n'est sauvegardé** : caméras (acteurs `RF_Transient`), teintes (overlay éditeur) et noms (dessin 2D).
 
-## Tests
-
-11 tests d’automatisation Unreal (`Collab.*`) : protocole, session TCP en boucle locale (connexion, 3 participants, mauvais code, mauvaise version) et synchronisation du niveau (capture des transactions et du Ctrl+Z, création, suppression, propriétés, refus hors périmètre, empreinte).
+## Organisation du code
 
 ```
-Scripts/run-tests.sh  <UnrealEngine> <Projet.uproject>          # Linux
-Scripts\run-tests.bat <UnrealEngine> <Projet.uproject>          # Windows
-Scripts/run-e2e.sh    <UnrealEngine> <Projet.uproject> [--bus | --relay [IP:port]]  # 2 éditeurs, de bout en bout
-node Relay/test-relay.js                                         # le relais seul
-Scripts/run-visual.sh <UnrealEngine> <Projet.uproject>          # captures du rendu (GPU)
+Source/ToolEditorWindow/Private/
+  Protocol/  messages, liens d'invitation, connexions (TCP, relais, Message Bus)
+  Session/   la session, la synchronisation du niveau, le playtest (Manny), ce qui s'affiche dans le viewport
+  UI/        le panneau, les préférences, le bouton de la barre d'outils
+Relay/       le serveur relais (Node, sans dépendance) et son service systemd
 ```
-
-Le test de bout en bout lance un hôte et un invité dans deux processus séparés : divergence et resynchronisation, sauvegarde refusée chez l'invité, création, déplacements dans les deux sens, suppression. Il passe en TCP, par le Message Bus et par le relais (local, ou le vrai serveur avec `--relay collab.impin.fr:7780`). `run-tests.sh` lance un relais local pour `Collab.Session.Relay` si `node` est installé.
 
 ### Relais : installation sur un serveur
 
@@ -101,12 +97,10 @@ sudo systemctl enable --now collab-relay && sudo ufw allow 7780/tcp
 journalctl -u collab-relay -f      # sessions ouvertes, invités connectés
 ```
 
-On peut aussi les lancer depuis l'éditeur : *Tools → Session Frontend → Automation*, filtre « Collab ».
-Tests manuels à deux machines : [TESTS.md](TESTS.md).
 
 ## Limites connues
 
-- **Windows** : pas encore compilé ni testé. Au premier « Host a session » en TCP, Windows demande d'autoriser l'éditeur dans le pare-feu.
+- **Windows** : au premier « Host a session » en mode LAN, Windows demande d'autoriser l'éditeur dans le pare-feu (pas en mode Internet).
 - **Pas de chiffrement.** Par le relais, le trafic (caméras, modifications du niveau) traverse internet en clair ; seul qui connaît le code de session peut rejoindre. Pour un projet sensible : mode LAN derrière un VPN (Tailscale, WireGuard), qui chiffre. Le Message Bus a besoin du multicast, que Tailscale ne transmet pas.
 - **Relais** : jusqu'à 500 sessions, 7 invités par session. Le nom (`collab.impin.fr`) doit pointer directement sur le serveur : chez Cloudflare, enregistrement **DNS only** (nuage gris), le proxy ne laisse pas passer le port 7780.
 - **Confiance** : un participant invité peut modifier tous les acteurs du niveau (c'est le but). N'invitez que vos collaborateurs.

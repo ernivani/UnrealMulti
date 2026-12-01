@@ -1,8 +1,5 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
+#include "Session/CollabAvatar.h"
 
-#include "CollabAvatar.h"
-
-#include "CollabProtocol.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/TextRenderComponent.h"
@@ -15,20 +12,19 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/Base64.h"
 #include "Misc/PackageName.h"
+#include "Protocol/CollabProtocol.h"
+#include "Session/CollabViewport.h"
 
 #define LOCTEXT_NAMESPACE "CollabAvatar"
 
 namespace
 {
-	/** Mannequins have ~90 bones; anything far above is not a character worth streaming (or is abusive). */
 	constexpr int32 MaxBones = 1024;
 	constexpr int32 MaxMaterials = 32;
-	/** Parent-relative bone offsets beyond this are corrupt input. */
 	constexpr float MaxBoneOffset = 1.0e5f;
-	/** Farther than this between two messages (respawn, teleport): jump instead of gliding. */
 	constexpr double SnapDistance = 1000.0;
 	constexpr float Smoothing = 20.f;
-	constexpr float AvatarLabelHeight = 30.f;
+	constexpr float AvatarLabelLift = 30.f;
 
 	USkeletalMeshComponent* FindPlayerMesh(APawn* Pawn)
 	{
@@ -54,7 +50,6 @@ namespace
 		return nullptr;
 	}
 
-	/** Assets only: a dynamic material instance only exists in the sender's PIE world. */
 	FString GetMaterialAssetPath(const UMaterialInterface* Material)
 	{
 		while (const UMaterialInstanceDynamic* Dynamic = Cast<UMaterialInstanceDynamic>(Material))
@@ -82,7 +77,6 @@ bool CollabAvatar::CaptureLocal(FJsonObject& OutMessage)
 		return false;
 	}
 
-	// Scale is almost always 1: only sent when a bone actually scales
 	const bool bScaled = Bones.ContainsByPredicate([](const FTransform& Bone) { return !Bone.GetScale3D().Equals(FVector::OneVector, 1.e-3); });
 	TArray<float> Floats;
 	Floats.Reserve(NumBones * (bScaled ? 10 : 7));
@@ -116,8 +110,6 @@ bool CollabAvatar::CaptureLocal(FJsonObject& OutMessage)
 	return true;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-
 FCollabAvatar::~FCollabAvatar()
 {
 	Destroy();
@@ -130,7 +122,6 @@ AActor* FCollabAvatar::GetActor() const
 
 bool FCollabAvatar::Spawn(UWorld* World, const FString& PlayerName, const FLinearColor& Color)
 {
-	// Transient: never saved, never dirties the level, and the level sync ignores it
 	FActorSpawnParameters SpawnParameters;
 	SpawnParameters.ObjectFlags = RF_Transient;
 	SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -146,24 +137,12 @@ bool FCollabAvatar::Spawn(UWorld* World, const FString& PlayerName, const FLinea
 	NewActor->SetRootComponent(NewMesh);
 	NewMesh->RegisterComponent();
 
-	UTextRenderComponent* NewLabel = NewObject<UTextRenderComponent>(NewActor, TEXT("PlaytestName"), RF_Transient);
-	NewLabel->SetupAttachment(NewMesh);
-	NewLabel->SetUsingAbsoluteLocation(true);
-	NewLabel->SetUsingAbsoluteRotation(true);
-	NewLabel->SetUsingAbsoluteScale(true);
-	NewLabel->SetText(FText::Format(LOCTEXT("PlaytestLabel", "{0} (playing)"), FText::FromString(PlayerName)));
-	NewLabel->SetTextRenderColor(Color.ToFColor(true));
-	NewLabel->SetHorizontalAlignment(EHTA_Center);
-	NewLabel->SetVerticalAlignment(EVRTA_TextBottom);
-	NewLabel->SetWorldSize(24.f);
-	NewLabel->SetCastShadow(false);
-	NewLabel->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	NewLabel->RegisterComponent();
+	const FText LabelText = FText::Format(LOCTEXT("PlaytestLabel", "{0} (playing)"), FText::FromString(PlayerName));
+	UTextRenderComponent* NewLabel = CollabViewport::CreateNameLabel(NewActor, NewMesh, LabelText, Color);
 
 	NewActor->SetActorLabel(FString::Printf(TEXT("Playtest of %s"), *PlayerName), false);
 	NewActor->SetLockLocation(true);
 	NewActor->SetActorEnableCollision(false);
-	// In the editor level it never shows in a game; in a game world (we play too) it's what we came to see
 	NewActor->SetActorHiddenInGame(!World->IsGameWorld());
 
 	Actor = NewActor;
@@ -228,30 +207,20 @@ bool FCollabAvatar::Apply(const FJsonObject& Message, UWorld* World, const FStri
 		MeshPath = Path;
 		MaterialPaths.Reset();
 	}
-	// Different skeleton than ours (other content version): nothing sensible to show
 	if (Mesh->BoneSpaceTransforms.Num() != NumBones)
 	{
 		return false;
 	}
 
-	const TArray<TSharedPtr<FJsonValue>>* Materials = nullptr;
-	if (Message.TryGetArrayField(TEXT("mats"), Materials) && Materials->Num() <= MaxMaterials)
+	TArray<FString> Paths;
+	if (CollabProtocol::ReadStrings(Message, TEXT("mats"), Paths) && Paths.Num() <= MaxMaterials && Paths != MaterialPaths)
 	{
-		TArray<FString> Paths;
-		for (const TSharedPtr<FJsonValue>& Value : *Materials)
+		for (int32 Index = 0; Index < Paths.Num(); ++Index)
 		{
-			Paths.Add(Value.IsValid() ? Value->AsString() : FString());
+			UMaterialInterface* Material = FPackageName::IsValidObjectPath(Paths[Index]) ? LoadObject<UMaterialInterface>(nullptr, *Paths[Index]) : nullptr;
+			Mesh->SetMaterial(Index, Material);
 		}
-		if (Paths != MaterialPaths)
-		{
-			for (int32 Index = 0; Index < Paths.Num(); ++Index)
-			{
-				UMaterialInterface* Material = FPackageName::IsValidObjectPath(Paths[Index]) ? LoadObject<UMaterialInterface>(nullptr, *Paths[Index]) : nullptr;
-				// Null puts the mesh's own material back
-				Mesh->SetMaterial(Index, Material);
-			}
-			MaterialPaths = MoveTemp(Paths);
-		}
+		MaterialPaths = MoveTemp(Paths);
 	}
 
 	for (int32 Bone = 0; Bone < NumBones; ++Bone)
@@ -278,7 +247,6 @@ void FCollabAvatar::Tick(float DeltaTime, const FVector* ViewLocation)
 		return;
 	}
 
-	// Messages come 15 times a second: glide between them so the movement looks continuous
 	const FTransform Current = Ghost->GetActorTransform();
 	if (FVector::Dist(Current.GetLocation(), Target.GetLocation()) > SnapDistance)
 	{
@@ -298,28 +266,14 @@ void FCollabAvatar::Tick(float DeltaTime, const FVector* ViewLocation)
 	const UPoseableMeshComponent* Body = Mesh.Get();
 	if (Name && Body && ViewLocation)
 	{
-		// Above the head, facing our view, roughly constant size on screen
-		const double Distance = FVector::Dist(*ViewLocation, Body->Bounds.Origin);
-		const float Scale = FMath::Clamp(static_cast<float>(Distance / 800.0), 0.25f, 40.f);
-		const FVector Location = Body->Bounds.Origin + FVector(0.f, 0.f, Body->Bounds.BoxExtent.Z + AvatarLabelHeight * Scale);
-		Name->SetWorldLocationAndRotation(Location, (*ViewLocation - Location).Rotation());
-		Name->SetWorldScale3D(FVector(Scale));
+		const FVector Head = Body->Bounds.Origin + FVector(0.f, 0.f, Body->Bounds.BoxExtent.Z);
+		CollabViewport::PlaceNameLabel(Name, Head, AvatarLabelLift, *ViewLocation);
 	}
 }
 
 void FCollabAvatar::Destroy()
 {
-	if (AActor* Ghost = Actor.Get())
-	{
-		if (GEditor && Ghost->IsSelected())
-		{
-			GEditor->SelectActor(Ghost, false, true);
-		}
-		if (UWorld* World = Ghost->GetWorld())
-		{
-			World->DestroyActor(Ghost);
-		}
-	}
+	CollabViewport::DestroyActor(Actor.Get());
 	Forget();
 }
 

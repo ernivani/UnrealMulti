@@ -1,61 +1,62 @@
-// Copyright Epic Games, Inc. All Rights Reserved.
-
 #include "ToolEditorWindow.h"
-#include "ToolEditorWindowStyle.h"
-#include "ToolEditorWindowCommands.h"
-#include "CollabSession.h"
-#include "SCollabPanel.h"
-#include "Widgets/Docking/SDockTab.h"
-#include "ToolMenus.h"
 
-static const FName ToolEditorWindowTabName("ToolEditorWindow");
+#include "Session/CollabSession.h"
+#include "ToolMenus.h"
+#include "UI/SCollabPanel.h"
+#include "UI/ToolEditorWindowCommands.h"
+#include "UI/ToolEditorWindowStyle.h"
+#include "Widgets/Docking/SDockTab.h"
 
 #define LOCTEXT_NAMESPACE "FToolEditorWindowModule"
 
+static const FName CollabPanelTabName(TEXT("ToolEditorWindow"));
+
 void FToolEditorWindowModule::StartupModule()
 {
-	// This code will execute after your module is loaded into memory; the exact timing is specified in the .uplugin file per-module
-	
 	FToolEditorWindowStyle::Initialize();
-	FToolEditorWindowStyle::ReloadTextures();
-
 	FToolEditorWindowCommands::Register();
 
 	Session = MakeShared<FCollabSession>();
-	
-	PluginCommands = MakeShareable(new FUICommandList);
 
-	PluginCommands->MapAction(
-		FToolEditorWindowCommands::Get().OpenPluginWindow,
-		FExecuteAction::CreateRaw(this, &FToolEditorWindowModule::PluginButtonClicked),
-		FCanExecuteAction());
+	Commands = MakeShared<FUICommandList>();
+	Commands->MapAction(FToolEditorWindowCommands::Get().OpenPluginWindow, FExecuteAction::CreateRaw(this, &FToolEditorWindowModule::OpenPanel));
 
 	UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FToolEditorWindowModule::RegisterMenus));
-	
-	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(ToolEditorWindowTabName, FOnSpawnTab::CreateRaw(this, &FToolEditorWindowModule::OnSpawnPluginTab))
-		.SetDisplayName(LOCTEXT("FToolEditorWindowTabTitle", "Collab Presence"))
+
+	FGlobalTabmanager::Get()->RegisterNomadTabSpawner(CollabPanelTabName, FOnSpawnTab::CreateRaw(this, &FToolEditorWindowModule::SpawnPanelTab))
+		.SetDisplayName(LOCTEXT("TabTitle", "Collab Presence"))
 		.SetMenuType(ETabSpawnerMenuType::Hidden);
 }
 
 void FToolEditorWindowModule::ShutdownModule()
 {
-	// This function may be called during shutdown to clean up your module.  For modules that support dynamic reloading,
-	// we call this function before unloading the module.
-
 	Session.Reset();
-
 	UToolMenus::UnRegisterStartupCallback(this);
-
 	UToolMenus::UnregisterOwner(this);
-
-	FToolEditorWindowStyle::Shutdown();
-
+	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(CollabPanelTabName);
 	FToolEditorWindowCommands::Unregister();
-
-	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(ToolEditorWindowTabName);
+	FToolEditorWindowStyle::Shutdown();
 }
 
-TSharedRef<SDockTab> FToolEditorWindowModule::OnSpawnPluginTab(const FSpawnTabArgs& SpawnTabArgs)
+void FToolEditorWindowModule::RegisterMenus()
+{
+	FToolMenuOwnerScoped OwnerScoped(this);
+	const TSharedPtr<FUICommandInfo>& OpenCommand = FToolEditorWindowCommands::Get().OpenPluginWindow;
+
+	UToolMenu* WindowMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
+	WindowMenu->FindOrAddSection("WindowLayout").AddMenuEntryWithCommandList(OpenCommand, Commands);
+
+	UToolMenu* Toolbar = UToolMenus::Get()->ExtendMenu("LevelEditor.LevelEditorToolBar.PlayToolBar");
+	FToolMenuEntry& Button = Toolbar->FindOrAddSection("PluginTools").AddEntry(FToolMenuEntry::InitToolBarButton(OpenCommand));
+	Button.SetCommandList(Commands);
+}
+
+void FToolEditorWindowModule::OpenPanel()
+{
+	FGlobalTabmanager::Get()->TryInvokeTab(CollabPanelTabName);
+}
+
+TSharedRef<SDockTab> FToolEditorWindowModule::SpawnPanelTab(const FSpawnTabArgs& Args)
 {
 	return SNew(SDockTab)
 		.TabRole(ETabRole::NomadTab)
@@ -64,36 +65,6 @@ TSharedRef<SDockTab> FToolEditorWindowModule::OnSpawnPluginTab(const FSpawnTabAr
 		];
 }
 
-void FToolEditorWindowModule::PluginButtonClicked()
-{
-	FGlobalTabmanager::Get()->TryInvokeTab(ToolEditorWindowTabName);
-}
-
-void FToolEditorWindowModule::RegisterMenus()
-{
-	// Owner will be used for cleanup in call to UToolMenus::UnregisterOwner
-	FToolMenuOwnerScoped OwnerScoped(this);
-
-	{
-		UToolMenu* Menu = UToolMenus::Get()->ExtendMenu("LevelEditor.MainMenu.Window");
-		{
-			FToolMenuSection& Section = Menu->FindOrAddSection("WindowLayout");
-			Section.AddMenuEntryWithCommandList(FToolEditorWindowCommands::Get().OpenPluginWindow, PluginCommands);
-		}
-	}
-
-	{
-		UToolMenu* ToolbarMenu = UToolMenus::Get()->ExtendMenu("LevelEditor.LevelEditorToolBar.PlayToolBar");
-		{
-			FToolMenuSection& Section = ToolbarMenu->FindOrAddSection("PluginTools");
-			{
-				FToolMenuEntry& Entry = Section.AddEntry(FToolMenuEntry::InitToolBarButton(FToolEditorWindowCommands::Get().OpenPluginWindow));
-				Entry.SetCommandList(PluginCommands);
-			}
-		}
-	}
-}
-
 #undef LOCTEXT_NAMESPACE
-	
+
 IMPLEMENT_MODULE(FToolEditorWindowModule, ToolEditorWindow)
