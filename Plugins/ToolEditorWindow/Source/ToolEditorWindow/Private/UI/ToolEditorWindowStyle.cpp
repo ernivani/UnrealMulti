@@ -15,7 +15,7 @@ void FToolEditorWindowStyle::Initialize()
 
 	StyleInstance = MakeShared<FSlateStyleSet>(GetStyleSetName());
 	StyleInstance->SetContentRoot(IPluginManager::Get().FindPlugin(TEXT("ToolEditorWindow"))->GetBaseDir() / TEXT("Resources"));
-	StyleInstance->Set("ToolEditorWindow.OpenPluginWindow", new FSlateVectorImageBrush(StyleInstance->RootToContentDir(TEXT("PlaceholderButtonIcon"), TEXT(".svg")), FVector2D(20.f, 20.f)));
+	StyleInstance->Set("ToolEditorWindow.OpenPluginWindow", new FSlateVectorImageBrush(StyleInstance->RootToContentDir(TEXT("CollabPresenceIcon"), TEXT(".svg")), FVector2D(20.f, 20.f)));
 	FSlateStyleRegistry::RegisterSlateStyle(*StyleInstance);
 }
 

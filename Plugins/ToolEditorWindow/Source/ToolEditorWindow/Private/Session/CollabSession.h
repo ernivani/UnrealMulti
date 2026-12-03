@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Session/CollabLevelSync.h"
+#include "Session/CollabPlayWorldSync.h"
 #include "UI/CollabSettings.h"
 #include "TickableEditorObject.h"
 #include "UObject/StrongObjectPtr.h"
@@ -184,6 +185,7 @@ private:
 	void ResetLocalSendState();
 	void SendLocalState(double Now);
 	void SendLocalAvatar(double Now);
+	void SendLocalWorld(double Now);
 
 	FParticipant& AddParticipant(int32 Id, const FString& Name, const FString& Level);
 	void RemoveParticipant(int32 Id);
@@ -259,11 +261,15 @@ private:
 	TMap<int32, FParticipant> Participants;
 	uint32 RosterVersion = 0;
 	FCollabLevelSync LevelSync;
+	FCollabPlayWorldSync PlayWorldSync;
 
 	double LastSendTime = 0.0;
 	double LastHeartbeatTime = 0.0;
 	double LastFingerprintTime = 0.0;
 	double LastAvatarSendTime = 0.0;
+	double LastWorldSendTime = 0.0;
+	double LastWorldFullTime = 0.0;
+	bool bWasPlaying = false;
 	bool bCameraSent = false;
 	FVector LastSentCamLocation = FVector::ZeroVector;
 	FRotator LastSentCamRotation = FRotator::ZeroRotator;

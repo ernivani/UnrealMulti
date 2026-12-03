@@ -37,6 +37,8 @@ namespace
 	constexpr double RelayRetryInterval = 5.0;
 	constexpr double EditHoldDuration = 1.5;
 	constexpr int32 MaxQueuedOpsPerLevel = 50000;
+	constexpr double WorldSendInterval = 0.2;
+	constexpr double WorldFullInterval = 3.0;
 
 	FString GetOpPackage(const FJsonObject& Op)
 	{
@@ -363,6 +365,9 @@ void FCollabSession::Tick(float DeltaTime)
 		bWasOnHostLevel = bOnHostLevel;
 		SendLocalState(Now);
 		SendLocalAvatar(Now);
+		PlayWorldSync.SetLocalId(LocalId);
+		SendLocalWorld(Now);
+		PlayWorldSync.Tick(DeltaTime);
 		TickAvatars(DeltaTime, Now);
 		FollowTick(DeltaTime);
 		UpdateLabels();
@@ -414,6 +419,8 @@ void FCollabSession::EnterIdle()
 	ShownLevel.Reset();
 	bWasOnHostLevel = false;
 	QueuedEdits.Reset();
+	PlayWorldSync.Reset();
+	bWasPlaying = false;
 	bRelayRecovering = false;
 	bJoinResync = false;
 
@@ -666,6 +673,14 @@ void FCollabSession::HandleGuestMessage(int32 LinkIndex, const FString& Json)
 			ShowPing(GuestId, Location, true);
 			SendToGuests(Message.ToSharedRef(), GuestId);
 		}
+	}
+	else if (Type == TEXT("world"))
+	{
+		if (IsOnMyLevel(*Participant))
+		{
+			PlayWorldSync.ApplyRemote(GuestId, Participant->Name, *Message);
+		}
+		SendToGuests(Message.ToSharedRef(), GuestId);
 	}
 	else if (Type == TEXT("resync_request") && bSyncEdits)
 	{
@@ -1020,6 +1035,13 @@ void FCollabSession::HandleHostMessage(const FString& Json)
 	else if (Type == TEXT("edit") && Sender && bSyncEdits)
 	{
 		ApplyEdit(*Message, From);
+	}
+	else if (Type == TEXT("world") && Sender)
+	{
+		if (IsOnMyLevel(*Sender))
+		{
+			PlayWorldSync.ApplyRemote(From, Sender->Name, *Message);
+		}
 	}
 	else if (Type == TEXT("ping") && Sender)
 	{
@@ -1421,6 +1443,7 @@ FCollabSession::FParticipant& FCollabSession::AddParticipant(int32 Id, const FSt
 
 void FCollabSession::RemoveParticipant(int32 Id)
 {
+	PlayWorldSync.ForgetParticipant(Id);
 	if (FParticipant* Participant = Participants.Find(Id))
 	{
 		DestroyParticipantVisuals(*Participant);
@@ -1489,6 +1512,7 @@ void FCollabSession::ApplyState(FParticipant& Participant, const FJsonObject& Me
 			if (PlayMode == ECollabPlayMode::None)
 			{
 				Participant.Avatar.Reset();
+				PlayWorldSync.ForgetParticipant(Participant.Id);
 			}
 			if (UTextRenderComponent* Label = Participant.Label.Get())
 			{
@@ -1612,6 +1636,41 @@ void FCollabSession::OnLocalLevelChanged()
 		ApplyQueuedEdits();
 	}
 	UpdateAllParticipantVisuals();
+}
+
+void FCollabSession::SendLocalWorld(double Now)
+{
+	if (GetLocalPlayMode() == ECollabPlayMode::None)
+	{
+		if (bWasPlaying)
+		{
+			bWasPlaying = false;
+			PlayWorldSync.ResetCapture();
+		}
+		return;
+	}
+	if (!bWasPlaying)
+	{
+		bWasPlaying = true;
+		LastWorldFullTime = 0.0;
+	}
+	if (Now - LastWorldSendTime < WorldSendInterval || !HasRecipients())
+	{
+		return;
+	}
+	LastWorldSendTime = Now;
+	const bool bFull = Now - LastWorldFullTime >= WorldFullInterval;
+	if (bFull)
+	{
+		LastWorldFullTime = Now;
+	}
+
+	const TSharedRef<FJsonObject> World = CollabProtocol::MakeMessage(TEXT("world"));
+	if (PlayWorldSync.CaptureLocal(*World, bFull))
+	{
+		World->SetNumberField(TEXT("from"), LocalId);
+		SendToEveryone(World);
+	}
 }
 
 void FCollabSession::ApplyAvatar(FParticipant& Participant, const FJsonObject& Message)

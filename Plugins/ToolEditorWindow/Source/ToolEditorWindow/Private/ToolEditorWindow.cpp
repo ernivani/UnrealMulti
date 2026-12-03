@@ -23,8 +23,11 @@ void FToolEditorWindowModule::StartupModule()
 	Commands = MakeShared<FUICommandList>();
 	Commands->MapAction(FToolEditorWindowCommands::Get().OpenPluginWindow, FExecuteAction::CreateRaw(this, &FToolEditorWindowModule::OpenPanel));
 
-	PingClick = MakeShared<FCollabPingClick>(Session);
-	FSlateApplication::Get().RegisterInputPreProcessor(PingClick);
+	if (FSlateApplication::IsInitialized())
+	{
+		PingClick = MakeShared<FCollabPingClick>(Session);
+		FSlateApplication::Get().RegisterInputPreProcessor(PingClick);
+	}
 
 	UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FToolEditorWindowModule::RegisterMenus));
 
@@ -36,7 +39,7 @@ void FToolEditorWindowModule::StartupModule()
 void FToolEditorWindowModule::ShutdownModule()
 {
 	Session.Reset();
-	if (FSlateApplication::IsInitialized())
+	if (PingClick && FSlateApplication::IsInitialized())
 	{
 		FSlateApplication::Get().UnregisterInputPreProcessor(PingClick);
 	}

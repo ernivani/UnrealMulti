@@ -119,6 +119,7 @@ void FCollabSession::UpdateParticipantVisuals(FParticipant& Participant)
 	if (!IsOnMyLevel(Participant))
 	{
 		DestroyParticipantVisuals(Participant);
+		PlayWorldSync.ForgetParticipant(Participant.Id);
 		return;
 	}
 	if (ULineBatchComponent* Batcher = World->GetLineBatcher(UWorld::ELineBatcherType::ForegroundPersistent))

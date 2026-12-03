@@ -26,6 +26,12 @@ namespace
 	constexpr float Smoothing = 20.f;
 	constexpr float AvatarLabelLift = 30.f;
 
+	bool IsWorldBody(const USkeletalMeshComponent* Mesh)
+	{
+		return Mesh && Mesh->GetSkeletalMeshAsset() && Mesh->IsVisible() && !Mesh->bHiddenInGame
+			&& Mesh->FirstPersonPrimitiveType != EFirstPersonPrimitiveType::FirstPerson;
+	}
+
 	USkeletalMeshComponent* FindPlayerMesh(APawn* Pawn)
 	{
 		if (!Pawn)
@@ -34,7 +40,7 @@ namespace
 		}
 		if (const ACharacter* Character = Cast<ACharacter>(Pawn))
 		{
-			if (Character->GetMesh() && Character->GetMesh()->GetSkeletalMeshAsset())
+			if (IsWorldBody(Character->GetMesh()))
 			{
 				return Character->GetMesh();
 			}
@@ -42,7 +48,7 @@ namespace
 		TInlineComponentArray<USkeletalMeshComponent*> Meshes(Pawn);
 		for (USkeletalMeshComponent* Mesh : Meshes)
 		{
-			if (Mesh->GetSkeletalMeshAsset() && Mesh->IsVisible())
+			if (IsWorldBody(Mesh))
 			{
 				return Mesh;
 			}

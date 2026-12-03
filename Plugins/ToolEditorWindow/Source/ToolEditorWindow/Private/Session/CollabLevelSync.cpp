@@ -497,9 +497,33 @@ FCollabLevelSync::FApplyResult FCollabLevelSync::ApplyOps(const TArray<TSharedPt
 
 AActor* FCollabLevelSync::FindPlayCounterpart(const AActor* EditorActor)
 {
-	ULevel* PlayLevel = EditorActor ? FindPlayLevel(EditorActor->GetLevel()) : nullptr;
-	AActor* Counterpart = PlayLevel ? FindObjectFast<AActor>(PlayLevel, EditorActor->GetFName()) : nullptr;
-	return IsValid(Counterpart) && Counterpart->IsA(EditorActor->GetClass()) ? Counterpart : nullptr;
+	const UWorld* PlayWorld = GEditor ? GEditor->PlayWorld.Get() : nullptr;
+	if (!EditorActor || !PlayWorld)
+	{
+		return nullptr;
+	}
+	const auto FindIn = [EditorActor](ULevel* Level) -> AActor*
+	{
+		AActor* Counterpart = Level ? FindObjectFast<AActor>(Level, EditorActor->GetFName()) : nullptr;
+		return IsValid(Counterpart) && Counterpart->IsA(EditorActor->GetClass()) ? Counterpart : nullptr;
+	};
+
+	ULevel* PlayLevel = FindPlayLevel(EditorActor->GetLevel());
+	if (AActor* Counterpart = FindIn(PlayLevel))
+	{
+		return Counterpart;
+	}
+	for (ULevel* Level : PlayWorld->GetLevels())
+	{
+		if (Level != PlayLevel)
+		{
+			if (AActor* Counterpart = FindIn(Level))
+			{
+				return Counterpart;
+			}
+		}
+	}
+	return nullptr;
 }
 
 bool FCollabLevelSync::ApplyMove(const FJsonObject& Op)
