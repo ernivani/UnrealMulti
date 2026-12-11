@@ -1,0 +1,3 @@
+[submodule "Plugins/Collab"]
+	path = Plugins/Collab
+	url = https://github.com/Impin-team/collab.git
